@@ -1,0 +1,8 @@
+[package]
+name = "rustody-chains"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustody-core = { path = "../rustody-core" }
+async-trait = { workspace = true }

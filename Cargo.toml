@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/*",
+    "services/*"
+]
+resolver = "2"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+anyhow = "1"
+async-trait = "0.1"
