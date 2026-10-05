@@ -11,17 +11,26 @@ use tracing::{error, info};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-    dotenv().ok(); // Ignore error if .env doesn't exist
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(false)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    dotenv().ok();
 
     let wss_url = env::var("EVM_WSS_URL").context("EVM_WSS_URL must be set")?;
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
 
-    info!("Connecting to NATS at {}", nats_url);
+    info!(nats_url = %nats_url, "Connecting to NATS");
     let nats_client = async_nats::connect(&nats_url).await?;
     let jetstream = jetstream::new(nats_client);
 
-    // Auto-provision stream
     let stream_name = "EVM_BLOCKS";
     let subject = "evm.blocks.*";
     
@@ -30,15 +39,15 @@ async fn main() -> Result<()> {
         subjects: vec![subject.to_string()],
         ..Default::default()
     }).await {
-        Ok(_) => info!("Stream {} created or already exists", stream_name),
-        Err(e) => info!("Stream creation note (may already exist): {}", e),
+        Ok(_) => info!(stream = %stream_name, "Stream created or verified"),
+        Err(e) => info!(stream = %stream_name, error = %e, "Stream creation note (may already exist)"),
     }
 
-    info!("Connecting to EVM WSS at {}", wss_url);
+    info!(wss_url = %wss_url, "Connecting to EVM WSS");
     let ws = WsConnect::new(&wss_url);
     let provider = ProviderBuilder::new().on_ws(ws).await?;
 
-    info!("Subscribing to new blocks...");
+    info!("Subscribing to new blocks");
     let sub = provider.subscribe_blocks().await?;
     let mut stream = sub.into_stream();
 
@@ -51,9 +60,8 @@ async fn main() -> Result<()> {
             }
         };
         
-        info!("New block header: {}", block_number);
+        info!(block_number, block_hash = %block_hash, "New block header received");
 
-        // Fetch full block with transactions
         match provider.get_block_by_hash(block_hash, BlockTransactionsKind::Full).await {
             Ok(Some(block)) => {
                 let transactions = match block.transactions {
@@ -68,6 +76,7 @@ async fn main() -> Result<()> {
                     _ => vec![],
                 };
 
+                let tx_count = transactions.len();
                 let payload = EvmBlockPayload {
                     block_number,
                     block_hash: block_hash.to_string(),
@@ -75,20 +84,20 @@ async fn main() -> Result<()> {
                 };
 
                 let json_payload = serde_json::to_vec(&payload)?;
-                let publish_subject = format!("evm.blocks.ethereum"); // Hardcoded network for now
+                let publish_subject = "evm.blocks.ethereum";
                 
-                match jetstream.publish(publish_subject, json_payload.into()).await {
+                match jetstream.publish(publish_subject.to_string(), json_payload.into()).await {
                     Ok(ack) => {
                         match ack.await {
-                            Ok(_) => info!("Published block {} to NATS", block_number),
-                            Err(e) => error!("Failed to receive ack from NATS for block {}: {}", block_number, e),
+                            Ok(_) => info!(block_number, block_hash = %block_hash, tx_count, subject = %publish_subject, "Published block to NATS"),
+                            Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Failed to receive ack from NATS for block"),
                         }
                     },
-                    Err(e) => error!("Failed to publish block {} to NATS: {}", block_number, e),
+                    Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Failed to publish block to NATS"),
                 }
             }
-            Ok(None) => error!("Block {} not found by hash", block_number),
-            Err(e) => error!("Error fetching full block {}: {}", block_number, e),
+            Ok(None) => error!(block_number, block_hash = %block_hash, "Block not found by hash"),
+            Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Error fetching full block"),
         }
     }
 

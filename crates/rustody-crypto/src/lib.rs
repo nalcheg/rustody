@@ -9,7 +9,6 @@ pub struct PrivateKeyWrapper {
 }
 
 impl PrivateKeyWrapper {
-    /// Creates a new PrivateKeyWrapper.
     pub fn new(key_material: Vec<u8>) -> Self {
         Self { key_material }
     }
