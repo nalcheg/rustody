@@ -1,0 +1,25 @@
+[files]
+# Исключает папки из сканирования и построения AST
+excludeDirs = [
+    "target",
+]
+
+[cachePriming]
+enable = false
+
+[procMacro]
+attributes.enable = false
+
+[cargo]
+buildScripts.enable = false
+buildScripts.rebuildOnSave = false
+
+[check]
+enable = false
+extraArgs = ["--bin", "api", "--lib"]
+
+[diagnostics]
+enable = false
+
+[lru]
+capacity = 256
