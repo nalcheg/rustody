@@ -3,7 +3,7 @@ use async_nats::jetstream::{self, consumer::pull::Config as ConsumerConfig};
 use dotenvy::dotenv;
 use futures::StreamExt;
 use rustody_core::EvmBlockPayload;
-use rustody_db::{init_db_pool, is_address_tracked, run_migrations};
+use rustody_db::{init_db_pool, is_address_tracked, run_migrations, run_fixtures};
 use std::env;
 use tracing::{error, info};
 
@@ -25,13 +25,18 @@ async fn main() -> Result<()> {
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
     let db_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
 
-    info!(db_url = %db_url, "Initializing DB pool");
     let pool = init_db_pool(&db_url).await.context("Failed to init DB pool")?;
+    info!("Database pool initialized");
 
     info!("Running database migrations");
     run_migrations(&pool).await.context("Failed to run DB migrations")?;
 
-    info!(nats_url = %nats_url, "Connecting to NATS");
+    if env::var("RUN_FIXTURES").unwrap_or_default() == "true" {
+        info!("Running database fixtures");
+        run_fixtures(&pool).await.context("Failed to run DB fixtures")?;
+    }
+
+    info!("Connecting to NATS");
     let nats_client = async_nats::connect(&nats_url).await?;
     let jetstream = jetstream::new(nats_client);
 

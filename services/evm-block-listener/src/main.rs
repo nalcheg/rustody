@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     let wss_url = env::var("EVM_WSS_URL").context("EVM_WSS_URL must be set")?;
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
 
-    info!(nats_url = %nats_url, "Connecting to NATS");
+    info!("Connecting to NATS");
     let nats_client = async_nats::connect(&nats_url).await?;
     let jetstream = jetstream::new(nats_client);
 
@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
         Err(e) => info!(stream = %stream_name, error = %e, "Stream creation note (may already exist)"),
     }
 
-    info!(wss_url = %wss_url, "Connecting to EVM WSS");
+    info!("Connecting to EVM WSS");
     let ws = WsConnect::new(&wss_url);
     let provider = ProviderBuilder::new().on_ws(ws).await?;
 

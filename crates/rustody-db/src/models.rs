@@ -1,0 +1,72 @@
+use chrono::NaiveDateTime;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Tenant {
+    pub id: Uuid,
+    pub name: String,
+    pub parent_tenant_id: Option<Uuid>,
+    pub api_key_hash: String,
+    pub webhook_url: Option<String>,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Network {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Chain {
+    pub id: String,
+    pub network_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Asset {
+    pub id: String,
+    pub chain_id: String,
+    pub asset_type: String,
+    pub address: String,
+    pub symbol: String,
+    pub decimals: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Address {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub network_id: String,
+    pub address_hash: String,
+    pub derivation_path_reference: String,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Transaction {
+    pub id: Uuid,
+    pub chain_id: String,
+    pub address_id: Uuid,
+    pub tx_hash: String,
+    pub direction: String,
+    pub amount: Decimal,
+    pub asset_id: String,
+    pub block_number: Option<i64>,
+    pub status: String,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Balance {
+    pub id: Uuid,
+    pub address_id: Uuid,
+    pub chain_id: String,
+    pub asset_id: String,
+    pub balance: Decimal,
+    pub updated_at: NaiveDateTime,
+}

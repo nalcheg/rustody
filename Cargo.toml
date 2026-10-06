@@ -14,8 +14,11 @@ anyhow = "1"
 async-trait = "0.1"
 alloy = { version = "0.2", features = ["full"] }
 async-nats = "0.36"
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio-rustls", "migrate"] }
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls", "migrate", "uuid", "chrono", "rust_decimal"] }
 dotenvy = "0.15"
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4.38", features = ["serde"] }
+rust_decimal = { version = "1.32", features = ["db-postgres"] }
