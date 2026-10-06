@@ -5,3 +5,6 @@
 3. **Keep SQL clean:** Do not write comments like `-- Create table X` before a `CREATE TABLE X` statement.
 4. **Data Isolation:** Migrations (schema only) go into `crates/rustody-db/migrations`, and data fixtures go into `crates/rustody-db/fixtures`.
 5. **Base units only:** Financial amounts should always be represented and stored in base atomic units (e.g., wei, satoshis). Formatting should be done exclusively at the presentation layer using the `decimals` field of the `assets` table.
+6. **API Segregation:** Administrative operations (like tenant creation) belong in `manager-api` (avoiding the word "admin" in external-facing components). Client operations belong in `tenant-api`. Swagger UI must be disabled in production (`APP_ENV=prod`).
+7. **Zero-Trust Secrets (Vault):** Address generation and transaction signing are delegated to a Hashicorp Vault Custom Secrets Engine (Go plugin). The Rust backend (Rustody) must never hold private keys or Seeds in memory. 
+8. **Hardened Derivation Only:** All address derivation is Hardened. Vault manages one Seed per tenant. EVM networks share the same `coin_type=60` path so a tenant gets the same address across Ethereum, BSC, Arbitrum, etc. Bitcoin and other non-EVM chains use their respective `coin_type`.
