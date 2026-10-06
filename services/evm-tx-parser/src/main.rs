@@ -3,9 +3,12 @@ use async_nats::jetstream::{self, consumer::pull::Config as ConsumerConfig};
 use dotenvy::dotenv;
 use futures::StreamExt;
 use rustody_core::EvmBlockPayload;
-use rustody_db::{init_db_pool, is_address_tracked, run_migrations, run_fixtures};
+use rustody_db::{get_tracked_addresses_by_network, init_db_pool, run_fixtures, run_migrations};
 use std::env;
+use std::time::{Duration, Instant};
 use tracing::{error, info};
+
+const ADDRESS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,15 +45,25 @@ async fn main() -> Result<()> {
 
     let stream_name = "EVM_BLOCKS";
     let stream = jetstream.get_stream(stream_name).await.context("Failed to get stream")?;
-    
+
     let durable_name = "evm_tx_parser_worker";
     let filter_subject = "evm.blocks.*";
     info!(stream = %stream_name, durable = durable_name, filter_subject, "Creating Pull Consumer");
-    let consumer = stream.create_consumer(ConsumerConfig {
-        durable_name: Some(durable_name.to_string()),
-        filter_subject: filter_subject.to_string(),
-        ..Default::default()
-    }).await?;
+    let consumer = stream
+        .create_consumer(ConsumerConfig {
+            durable_name: Some(durable_name.to_string()),
+            filter_subject: filter_subject.to_string(),
+            ..Default::default()
+        })
+        .await?;
+
+    let mut tracked_addresses = get_tracked_addresses_by_network(&pool, "evm").await?;
+    let mut last_address_refresh = Instant::now();
+    info!(
+        count = tracked_addresses.len(),
+        network_id = "evm",
+        "Loaded tracked addresses for EVM"
+    );
 
     let mut messages = consumer.messages().await?;
 
@@ -63,64 +76,59 @@ async fn main() -> Result<()> {
                         let block_number = payload.block_number;
                         let tx_count = payload.transactions.len();
                         info!(block_number, tx_count, "Processing block");
-                        
-                        let mut all_ok = true;
+
+                        if last_address_refresh.elapsed() >= ADDRESS_CACHE_TTL {
+                            match get_tracked_addresses_by_network(&pool, "evm").await {
+                                Ok(updated) => {
+                                    tracked_addresses = updated;
+                                    last_address_refresh = Instant::now();
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "Failed to refresh tracked addresses from DB");
+                                }
+                            }
+                        }
+
                         for tx in payload.transactions {
-                            match is_address_tracked(&pool, &tx.from).await {
-                                Ok(true) => {
+                            let from_lower = tx.from.to_lowercase();
+                            if tracked_addresses.contains(&from_lower) {
+                                info!(
+                                    block_number,
+                                    tx_hash = %tx.hash,
+                                    from = %tx.from,
+                                    value = %tx.value,
+                                    direction = "from",
+                                    "Found outgoing tx from tracked address"
+                                );
+                            }
+
+                            if let Some(to) = &tx.to {
+                                let to_lower = to.to_lowercase();
+                                if tracked_addresses.contains(&to_lower) {
                                     info!(
                                         block_number,
                                         tx_hash = %tx.hash,
-                                        from = %tx.from,
+                                        to = %to,
                                         value = %tx.value,
-                                        direction = "from",
+                                        direction = "to",
                                         "Found incoming tx on tracked address"
                                     );
-                                },
-                                Ok(false) => {},
-                                Err(e) => {
-                                    error!(block_number, tx_hash = %tx.hash, address = %tx.from, error = %e, "DB error checking address");
-                                    all_ok = false;
-                                }
-                            }
-                            
-                            if let Some(to) = &tx.to {
-                                match is_address_tracked(&pool, to).await {
-                                    Ok(true) => {
-                                        info!(
-                                            block_number,
-                                            tx_hash = %tx.hash,
-                                            to = %to,
-                                            value = %tx.value,
-                                            direction = "to",
-                                            "Found incoming tx on tracked address"
-                                        );
-                                    },
-                                    Ok(false) => {},
-                                    Err(e) => {
-                                        error!(block_number, tx_hash = %tx.hash, address = %to, error = %e, "DB error checking address");
-                                        all_ok = false;
-                                    }
                                 }
                             }
                         }
-                        
-                        if all_ok {
-                            if let Err(e) = msg.ack().await {
-                                error!(block_number, error = %e, "Failed to ack message");
-                            } else {
-                                info!(block_number, tx_count, "Block processed and acked");
-                            }
+
+                        if let Err(e) = msg.ack().await {
+                            error!(block_number, error = %e, "Failed to ack message");
                         } else {
-                            error!(block_number, "Failed to process all DB checks for block, not acking");
+                            info!(block_number, tx_count, "Block processed and acked");
                         }
-                    },
+                    }
                     Err(e) => {
                         error!(error = %e, "Failed to deserialize payload, acking invalid message to discard");
                         let _ = msg.ack().await;
                     }
                 }
-            },
+            }
             Err(e) => {
                 error!(error = %e, "Error receiving message from consumer");
             }

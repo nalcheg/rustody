@@ -8,6 +8,7 @@ use utoipa::{
     Modify, OpenApi,
 };
 use utoipa_swagger_ui::SwaggerUi;
+use rustody_core::VaultClient;
 use rustody_db::init_db_pool;
 
 mod tenants;
@@ -32,8 +33,13 @@ impl Modify for SecurityAddon {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(tenants::create_tenant),
-    components(schemas(tenants::CreateTenantRequest, tenants::CreateTenantResponse)),
+    paths(tenants::create_tenant, tenants::create_tenant_key),
+    components(schemas(
+        tenants::CreateTenantRequest,
+        tenants::CreateTenantResponse,
+        tenants::CreateTenantKeyRequest,
+        tenants::CreateTenantKeyResponse
+    )),
     modifiers(&SecurityAddon)
 )]
 struct ApiDoc;
@@ -41,7 +47,7 @@ struct ApiDoc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
-    
+
     tracing_subscriber::fmt()
         .with_max_level(Level::INFO)
         .json()
@@ -50,9 +56,10 @@ async fn main() -> anyhow::Result<()> {
 
     let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pool = init_db_pool(&db_url).await?;
+    let vault = VaultClient::from_env();
 
-    let mut manager_router = Router::new()
-        .merge(tenants::router(pool));
+    let state = tenants::AppState { pool, vault };
+    let mut manager_router = Router::new().merge(tenants::router(state));
 
     let app_env = env::var("APP_ENV").unwrap_or_else(|_| "development".into());
     if app_env != "prod" && app_env != "production" {
@@ -61,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     manager_router = manager_router.layer(TraceLayer::new_for_http());
-        
+
     let manager_addr = SocketAddr::from(([0, 0, 0, 0], 8001));
     let listener = tokio::net::TcpListener::bind(manager_addr).await?;
 
@@ -69,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
     if app_env != "prod" && app_env != "production" {
         info!("Swagger UI available at http://{}/swagger-ui", manager_addr);
     }
-    
+
     axum::serve(listener, manager_router).await.unwrap();
 
     Ok(())

@@ -18,5 +18,6 @@ tracing.workspace = true
 dotenvy.workspace = true
 tracing-subscriber.workspace = true
 rustody-db = { version = "0.1.0", path = "../../crates/rustody-db" }
+rustody-core = { version = "0.1.0", path = "../../crates/rustody-core" }
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
 utoipa-swagger-ui = { version = "10.0.1", features = ["axum"] }

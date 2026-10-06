@@ -8,6 +8,7 @@ use utoipa::{
     Modify, OpenApi,
 };
 use utoipa_swagger_ui::SwaggerUi;
+use rustody_core::VaultClient;
 use rustody_db::init_db_pool;
 
 mod api;
@@ -28,7 +29,11 @@ impl Modify for SecurityAddon {
 #[derive(OpenApi)]
 #[openapi(
     paths(api::create_address),
-    components(schemas(api::CreateAddressRequest, api::CreateAddressResponse)),
+    components(schemas(
+        api::CreateAddressRequest,
+        api::CreateAddressResponse,
+        api::ErrorResponse
+    )),
     modifiers(&SecurityAddon)
 )]
 struct ApiDoc;
@@ -36,7 +41,7 @@ struct ApiDoc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
-    
+
     tracing_subscriber::fmt()
         .with_max_level(Level::INFO)
         .json()
@@ -45,9 +50,10 @@ async fn main() -> anyhow::Result<()> {
 
     let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pool = init_db_pool(&db_url).await?;
+    let vault = VaultClient::from_env();
 
-    let mut tenant_router = Router::new()
-        .merge(api::router(pool));
+    let state = api::AppState { pool, vault };
+    let mut tenant_router = Router::new().merge(api::router(state));
 
     let app_env = env::var("APP_ENV").unwrap_or_else(|_| "development".into());
     if app_env != "prod" && app_env != "production" {
@@ -56,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tenant_router = tenant_router.layer(TraceLayer::new_for_http());
-        
+
     let tenant_addr = SocketAddr::from(([0, 0, 0, 0], 8000));
     let listener = tokio::net::TcpListener::bind(tenant_addr).await?;
 
@@ -64,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     if app_env != "prod" && app_env != "production" {
         info!("Swagger UI available at http://{}/swagger-ui", tenant_addr);
     }
-    
+
     axum::serve(listener, tenant_router).await.unwrap();
 
     Ok(())
