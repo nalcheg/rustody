@@ -8,3 +8,5 @@
 6. **API Segregation:** Administrative operations (like tenant creation) belong in `manager-api` (avoiding the word "admin" in external-facing components). Client operations belong in `tenant-api`. Swagger UI must be disabled in production (`APP_ENV=prod`).
 7. **Zero-Trust Secrets (Vault):** Address generation and transaction signing are delegated to a Hashicorp Vault Custom Secrets Engine (Go plugin). The Rust backend (Rustody) must never hold private keys or Seeds in memory. 
 8. **Hardened Derivation Only:** All address derivation is Hardened. Vault manages one Seed per tenant. EVM networks share the same `coin_type=60` path so a tenant gets the same address across Ethereum, BSC, Arbitrum, etc. Bitcoin and other non-EVM chains use their respective `coin_type`.
+9. **No Unit Tests:** Do not write, run, or maintain unit tests at this stage of the project.
+10. **Synchronize Schema/Fixtures and Documentation:** Whenever you make changes that alter the base schema or fixtures, you must update the corresponding sections of `README.md` to reflect these changes.

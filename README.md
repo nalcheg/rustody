@@ -1,0 +1,477 @@
+# Rustody
+
+Rustody is a high-performance, modular cryptocurrency custody and deposit monitoring engine built in Rust. It is engineered with a multi-tenant, zero-trust security architecture, delegating all cryptographic seed management, hardened key derivation, and transaction signing to HashiCorp Vault while coordinating high-throughput blockchain ingestion and accounting via PostgreSQL and NATS JetStream.
+
+---
+
+## Table of Contents
+
+- [Core Principles & Security Model](#core-principles--security-model)
+- [System Architecture](#system-architecture)
+  - [Topology Overview](#topology-overview)
+  - [Workspace Structure](#workspace-structure)
+  - [Component Status Matrix](#component-status-matrix)
+- [Infrastructure Dependencies](#infrastructure-dependencies)
+  - [PostgreSQL](#postgresql)
+  - [HashiCorp Vault](#hashicorp-vault)
+  - [NATS JetStream](#nats-jetstream)
+  - [Blockchain RPC / WebSocket](#blockchain-rpc--websocket)
+- [Configuration](#configuration)
+- [Getting Started](#getting-started)
+  - [Prerequisites](#prerequisites)
+  - [Database Setup & Migrations](#database-setup--migrations)
+  - [Running the Services](#running-the-services)
+- [End-to-End Workflow & API Usage](#end-to-end-workflow--api-usage)
+  - [1. Create Tenant (Manager API)](#1-create-tenant-manager-api)
+  - [2. Initialize Network Key in Vault (Manager API)](#2-initialize-network-key-in-vault-manager-api)
+  - [3. Generate Deposit Address (Tenant API)](#3-generate-deposit-address-tenant-api)
+  - [4. Blockchain Ingestion & Address Tracking](#4-blockchain-ingestion--address-tracking)
+  - [Interactive API Documentation (Swagger UI)](#interactive-api-documentation-swagger-ui)
+- [Database Schema & Fixtures](#database-schema--fixtures)
+  - [Full PostgreSQL Schema](#full-postgresql-schema)
+  - [Default Network & Asset Fixtures](#default-network--asset-fixtures)
+- [Development & Workspace Commands](#development--workspace-commands)
+
+---
+
+## Core Principles & Security Model
+
+1. **Zero-Trust Secrets (Vault Plugin):**
+   The Rustody application layer never stores, receives, or loads private keys or mnemonic seeds into memory. Address derivation and transaction signing are delegated to a HashiCorp Vault custom secrets engine.
+2. **Strict Hardened Derivation:**
+   All derived paths enforce BIP-44 hardened key paths (`m/44'/coin_type'/0'/0'/index'`). EVM networks share `coin_type=60`, enabling a single address per tenant index across Ethereum, BSC, Arbitrum, and other EVM-compatible networks. Non-EVM networks use their designated coin types (e.g., Tron `195`, Bitcoin `0`).
+3. **Atomic Base Units:**
+   All financial values are stored and calculated in atomic integer base units (such as wei or satoshis) using PostgreSQL `NUMERIC(78, 0)`. Decimal conversions are reserved exclusively for the presentation layer.
+4. **API Segregation & Multi-Tenancy:**
+   Administrative operations (tenant provisioning, key generation) reside in `manager-api` behind bearer token authentication. Client deposit workflows belong to `tenant-api` secured via hashed `X-API-Key` credentials.
+
+---
+
+## System Architecture
+
+### Topology Overview
+
+```
+                      +-----------------------------------+
+                      |      HashiCorp Vault Engine       |
+                      |   (Custom Secrets Plugin: BIP-44) |
+                      +-----------------+-----------------+
+                                        ^
+                        Derive Address  |  Create Key
+                                        |
++-------------------+         +---------+---------+         +-------------------+
+|    Tenant API     |         |    Manager API    |         | EVM Node / RPC    |
+|    (Port 8000)    |         |    (Port 8001)    |         | (WebSocket WSS)   |
++---------+---------+         +---------+---------+         +---------+---------+
+          |                             |                             |
+          | Store Derived               | Insert Tenant               | Block Stream
+          | Addresses                   | & Credentials               v
+          v                             v                   +-------------------+
++-------------------------------------------------+         |evm-block-listener |
+|                   PostgreSQL                    |         +---------+---------+
+| (tenants, addresses, transactions, balances)    |                   |
++-------------------------------------------------+                   | Publish
+          ^                                                           | evm.blocks.*
+          | Polling / Cache Tracked Addrs                             v
+          |                                                 +-------------------+
++---------+---------+        Pull Stream Messages           |   NATS JetStream  |
+|  evm-tx-parser    |<--------------------------------------|    (EVM_BLOCKS)   |
++-------------------+                                       +-------------------+
+```
+
+### Workspace Structure
+
+The repository is structured as a Cargo workspace partitioned into domain libraries (`crates/`) and runnable microservices (`services/`):
+
+```
+rustody/
+├── crates/
+│   ├── rustody-core/       # Domain types, Vault client, BIP-44 derivation utilities
+│   ├── rustody-crypto/     # Cryptographic memory safety wrappers (Zeroize)
+│   ├── rustody-db/         # SQLx migrations, schema fixtures, and DB access queries
+│   └── rustody-chains/     # Chain interaction interfaces and providers
+└── services/
+    ├── manager-api/        # Administrative REST API (tenants and key provisioning)
+    ├── tenant-api/         # Client REST API (address generation & management)
+    ├── evm-block-listener/ # WebSocket listener streaming full blocks into NATS
+    ├── evm-tx-parser/      # NATS consumer matching transactions against tracked addresses
+    ├── tx-scanner/         # Transaction confirmation scanner (in progress)
+    └── vault-signer/       # Vault transaction signer worker (in progress)
+```
+
+### Component Status Matrix
+
+| Component | Type | Status | Primary Responsibility |
+| :--- | :--- | :--- | :--- |
+| `crates/rustody-core` | Crate | **Active** | Core schemas, BIP-44 derivation paths, Vault HTTP client. |
+| `crates/rustody-crypto` | Crate | **Active** | Zeroizing memory wrappers for sensitive payloads. |
+| `crates/rustody-db` | Crate | **Active** | Postgres migrations, seed fixtures, connection pools, and queries. |
+| `crates/rustody-chains` | Crate | **Active** | Blockchain provider abstractions and network adapters. |
+| `manager-api` | Service | **Active** | Tenant creation, API key generation, Vault key initialization. |
+| `tenant-api` | Service | **Active** | Tenant-authenticated address generation and retrieval. |
+| `evm-block-listener` | Service | **Active** | Subscribes to EVM block headers via WSS, fetches full txs, publishes to NATS. |
+| `evm-tx-parser` | Service | **Active** | Pulls blocks from NATS JetStream, filters against cached addresses. |
+| `tx-scanner` | Service | *Scaffold* | Background transaction confirmation and status tracker. |
+| `vault-signer` | Service | *Scaffold* | Outbound transaction assembly and Vault signing coordinator. |
+
+---
+
+## Infrastructure Dependencies
+
+Rustody delegates infrastructure state and real-time messaging to specialized external systems. Access is configured entirely through environment variables.
+
+### PostgreSQL
+- **Role:** System of record for tenants, API keys, tracked addresses, assets, transactions, and balances.
+- **Key Features Used:** Native `UUID` primary/foreign keys and arbitrary-precision `NUMERIC(78, 0)` columns for cryptographic atomic units.
+- **Configured via:** `DATABASE_URL`
+
+### HashiCorp Vault
+- **Role:** Hardware/software root-of-trust running a custom Go secrets engine plugin. Houses the root master seeds and performs BIP-44 child key derivation and transaction signing.
+- **Configured via:** `VAULT_ADDR`, `VAULT_TOKEN` (or `ROOT_TOKEN`)
+
+### NATS JetStream
+- **Role:** High-throughput, persistent event streaming backbone. Decouples raw blockchain ingestion (`evm-block-listener`) from downstream parsing, filtering, and balance mutations (`evm-tx-parser`).
+- **Stream:** `EVM_BLOCKS` (subject: `evm.blocks.*`)
+- **Consumer:** Durable pull consumer `evm_tx_parser_worker`
+- **Configured via:** `NATS_URL`
+
+### Blockchain RPC / WebSocket
+- **Role:** Full EVM JSON-RPC node connection supporting WebSocket pub/sub for real-time `newHeads` block streaming and block fetching.
+- **Configured via:** `EVM_WSS_URL`
+
+---
+
+## Configuration
+
+Environment variables can be defined in a `.env` file at the root of the workspace. See [.env.example](.env.example) for reference:
+
+```bash
+# Environment Mode: "development", "staging", "prod" / "production"
+# (Swagger UI is disabled when set to prod/production)
+APP_ENV=development
+
+# Database Connection
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/rustody
+
+# NATS JetStream Broker
+NATS_URL=nats://localhost:4222
+
+# HashiCorp Vault Instance
+VAULT_ADDR=http://127.0.0.1:8200
+VAULT_TOKEN=root
+
+# Manager API Admin Token (Bearer Auth)
+ADMIN_API_KEY=change_me_in_production_admin_token
+
+# EVM Node WebSocket URL
+EVM_WSS_URL=wss://eth-mainnet.g.alchemy.com/v2/your-api-key
+
+# Load database seed fixtures on startup in evm-tx-parser (optional)
+RUN_FIXTURES=false
+```
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Rust toolchain:** 1.80+ (`cargo`, `rustc`)
+- **PostgreSQL:** 14+ instance running and accessible
+- **NATS Server:** 2.10+ with JetStream enabled (`nats-server -js`)
+- **HashiCorp Vault:** Configured with the Rustody custom secrets engine plugin mounted
+- **EVM WebSocket RPC:** Access to an Ethereum or EVM-compatible node endpoint
+
+### Database Setup & Migrations
+
+Database migrations are located in `crates/rustody-db/migrations` and run automatically on startup of `evm-tx-parser`. You can also execute them manually via SQL:
+
+```bash
+# Apply schema migrations directly
+psql "$DATABASE_URL" -f crates/rustody-db/migrations/20261006000001_initial_postgres_schema.sql
+
+# (Optional) Seed standard networks and assets fixtures
+psql "$DATABASE_URL" -f crates/rustody-db/fixtures/01_initial_data.sql
+```
+
+### Running the Services
+
+Each service can be compiled and executed independently from the repository root:
+
+```bash
+# 1. Run the administrative Manager API (Port 8001)
+cargo run --bin manager-api
+
+# 2. Run the client-facing Tenant API (Port 8000)
+cargo run --bin tenant-api
+
+# 3. Run the EVM Block Listener (ingests from RPC into NATS)
+cargo run --bin evm-block-listener
+
+# 4. Run the EVM Transaction Parser (filters NATS stream against DB)
+cargo run --bin evm-tx-parser
+```
+
+---
+
+## End-to-End Workflow & API Usage
+
+### 1. Create Tenant (Manager API)
+
+Administrative creation of a new customer/tenant generates a unique UUID and an API key with the `rt_` prefix.
+
+```bash
+curl -s -X POST http://localhost:8001/tenants \
+  -H "Authorization: Bearer change_me_in_production_admin_token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Acme Payments"
+  }'
+```
+
+**Response:**
+```json
+{
+  "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "name": "Acme Payments",
+  "api_key": "rt_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+> **Note:** The API key is hashed using SHA-256 before storage in PostgreSQL. Store the plaintext `api_key` securely; it cannot be retrieved again.
+
+---
+
+### 2. Initialize Network Key in Vault (Manager API)
+
+Before addresses can be derived for a tenant, the manager initializes the tenant's base hardened key on the designated network (e.g. `evm`, `tron`, `btc`):
+
+```bash
+curl -s -X POST http://localhost:8001/tenants/a1b2c3d4-e5f6-7890-abcd-ef1234567890/keys \
+  -H "Authorization: Bearer change_me_in_production_admin_token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "network_id": "evm"
+  }'
+```
+
+**Response:**
+```json
+{
+  "tenant_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "status": "created"
+}
+```
+
+---
+
+### 3. Generate Deposit Address (Tenant API)
+
+The tenant uses their API key in the `X-API-Key` header to generate deterministic deposit addresses. Derivation indices automatically increment per tenant and network:
+
+```bash
+curl -s -X POST http://localhost:8000/addresses \
+  -H "X-API-Key: rt_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "network_id": "evm"
+  }'
+```
+
+**Response:**
+```json
+{
+  "id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+  "address": "0x71C...397"
+}
+```
+
+The resulting address is stored in the `addresses` table and immediately tracked across all EVM chains associated with the network.
+
+---
+
+### 4. Blockchain Ingestion & Address Tracking
+
+1. **`evm-block-listener`** detects new block headers via WebSocket, retrieves full transaction payloads, and publishes serialized `EvmBlockPayload` JSON messages to NATS under `evm.blocks.ethereum`.
+2. **`evm-tx-parser`** pulls messages from the stream, checks transaction `from` and `to` recipients against an in-memory TTL cache of tracked addresses, and processes relevant transfers.
+
+---
+
+### Interactive API Documentation (Swagger UI)
+
+In development and staging environments (`APP_ENV != prod`), interactive OpenAPI documentation and Swagger UI are accessible:
+
+- **Manager API Swagger:** `http://localhost:8001/swagger-ui` (OpenAPI spec: `/api-docs/openapi.json`)
+- **Tenant API Swagger:** `http://localhost:8000/swagger-ui` (OpenAPI spec: `/api-docs/openapi.json`)
+
+Swagger endpoints are disabled when `APP_ENV=prod` or `APP_ENV=production`.
+
+---
+
+## Database Schema & Fixtures
+
+Per the architecture rules, schema migrations reside strictly in `crates/rustody-db/migrations/` and seed data fixtures in `crates/rustody-db/fixtures/`. 
+
+### Full PostgreSQL Schema
+
+Location: `crates/rustody-db/migrations/`
+
+```sql
+CREATE TYPE transaction_direction AS ENUM ('INGRESS', 'EGRESS');
+CREATE TYPE transaction_status AS ENUM ('PENDING', 'CONFIRMED', 'FAILED', 'DROPPED', 'REPLACED');
+
+CREATE TABLE tenants (
+    id UUID PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    parent_tenant_id UUID REFERENCES tenants(id),
+    api_key_hash VARCHAR(255) NOT NULL,
+    webhook_url TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_tenants_parent_id ON tenants(parent_tenant_id);
+
+-- Enforce tenant nesting depth max = 1
+CREATE OR REPLACE FUNCTION enforce_tenant_depth()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.parent_tenant_id IS NOT NULL THEN
+        IF EXISTS (SELECT 1 FROM tenants WHERE id = NEW.parent_tenant_id AND parent_tenant_id IS NOT NULL) THEN
+            RAISE EXCEPTION 'Tenant hierarchy depth cannot exceed 1';
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.parent_tenant_id IS NOT NULL AND OLD.parent_tenant_id IS DISTINCT FROM NEW.parent_tenant_id THEN
+        IF EXISTS (SELECT 1 FROM tenants WHERE parent_tenant_id = NEW.id) THEN
+            RAISE EXCEPTION 'Tenant hierarchy depth cannot exceed 1';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER enforce_tenant_depth_trigger
+BEFORE INSERT OR UPDATE ON tenants
+FOR EACH ROW EXECUTE FUNCTION enforce_tenant_depth();
+
+CREATE TABLE networks (
+    id VARCHAR(32) PRIMARY KEY,
+    name VARCHAR(255) NOT NULL
+);
+
+CREATE TABLE chains (
+    id VARCHAR(32) PRIMARY KEY,
+    network_id VARCHAR(32) NOT NULL REFERENCES networks(id),
+    name VARCHAR(255) NOT NULL
+);
+
+CREATE TABLE assets (
+    id VARCHAR(64) PRIMARY KEY,
+    chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
+    asset_type VARCHAR(50) NOT NULL,
+    address VARCHAR(255) NOT NULL,
+    symbol VARCHAR(50) NOT NULL,
+    decimals INTEGER NOT NULL,
+    UNIQUE(chain_id, address)
+);
+
+CREATE TABLE addresses (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id),
+    network_id VARCHAR(32) NOT NULL REFERENCES networks(id),
+    address_hash VARCHAR(255) NOT NULL,
+    derivation_path_reference VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    UNIQUE(tenant_id, address_hash, network_id)
+);
+CREATE INDEX idx_addresses_tenant_id ON addresses(tenant_id);
+CREATE INDEX idx_addresses_hash ON addresses(address_hash);
+
+CREATE TABLE transactions (
+    id UUID PRIMARY KEY,
+    chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
+    address_id UUID NOT NULL REFERENCES addresses(id),
+    tx_hash VARCHAR(255) NOT NULL,
+    direction transaction_direction NOT NULL,
+    amount NUMERIC(78, 0) NOT NULL,
+    asset_id VARCHAR(64) NOT NULL REFERENCES assets(id),
+    block_number BIGINT,
+    status transaction_status NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    UNIQUE(chain_id, tx_hash, direction)
+);
+CREATE INDEX idx_transactions_address_id ON transactions(address_id);
+CREATE INDEX idx_transactions_tx_hash ON transactions(tx_hash);
+CREATE INDEX idx_transactions_chain_asset ON transactions(chain_id, asset_id);
+
+CREATE TABLE balances (
+    id UUID PRIMARY KEY,
+    address_id UUID NOT NULL REFERENCES addresses(id),
+    chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
+    asset_id VARCHAR(64) NOT NULL REFERENCES assets(id),
+    balance NUMERIC(78, 0) NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    UNIQUE(address_id, chain_id, asset_id)
+);
+CREATE INDEX idx_balances_address_id ON balances(address_id);
+```
+
+### Default Network & Asset Fixtures
+
+Location: `crates/rustody-db/fixtures/01_initial_data.sql`
+
+```sql
+INSERT INTO networks (id, name)
+VALUES ('btc', 'Bitcoin'),
+       ('evm', 'EVM'),
+       ('tron', 'TRON')
+ON CONFLICT (id) DO UPDATE
+SET name = EXCLUDED.name;
+
+INSERT INTO chains (id, network_id, name)
+VALUES ('btc', 'btc', 'Bitcoin'),
+       ('btc-testnet3', 'btc', 'Bitcoin Testnet3'),
+       ('btc-testnet4', 'btc', 'Bitcoin Testnet4'),
+       ('eth', 'evm', 'Ethereum'),
+       ('eth-sepolia', 'evm', 'Ethereum Sepolia'),
+       ('polygon', 'evm', 'Polygon'),
+       ('polygon-amoy', 'evm', 'Polygon Amoy'),
+       ('tron-nile', 'tron', 'TRON Nile')
+ON CONFLICT (id) DO UPDATE
+SET network_id = EXCLUDED.network_id,
+    name = EXCLUDED.name;
+
+INSERT INTO assets (id, chain_id, asset_type, address, symbol, decimals)
+VALUES ('eth:eth', 'eth', 'native', 'native', 'ETH', 18),
+       ('eth-sepolia:eth', 'eth-sepolia', 'native', 'native', 'ETH', 18),
+       ('polygon:pol', 'polygon', 'native', 'native', 'POL', 18),
+       ('polygon-amoy:pol', 'polygon-amoy', 'native', 'native', 'POL', 18),
+       ('btc:btc', 'btc', 'native', 'native', 'BTC', 8),
+       ('tron-nile:trx', 'tron-nile', 'native', 'native', 'TRX', 6)
+ON CONFLICT (id) DO UPDATE
+SET chain_id = EXCLUDED.chain_id,
+    asset_type = EXCLUDED.asset_type,
+    address = EXCLUDED.address,
+    symbol = EXCLUDED.symbol,
+    decimals = EXCLUDED.decimals;
+```
+
+---
+
+## Development & Workspace Commands
+
+Check compiler diagnostics across all crates and services:
+
+```bash
+cargo check --workspace
+```
+
+Verify formatting style:
+
+```bash
+cargo fmt --check
+```
+
+Build release binaries:
+
+```bash
+cargo build --workspace --release
+```
