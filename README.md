@@ -93,8 +93,8 @@ rustody/
 └── services/
     ├── manager-api/        # Administrative REST API (tenants and key provisioning)
     ├── tenant-api/         # Client REST API (address generation & management)
-    ├── evm-block-listener/ # WebSocket listener streaming full blocks into NATS
-    ├── evm-tx-parser/      # NATS consumer matching transactions against tracked addresses
+    ├── evm-block-listener/ # WebSocket listener streaming block hashes into NATS
+    ├── evm-tx-parser/      # NATS consumer fetching full blocks & scanning transactions and ERC20 transfers
     ├── tx-scanner/         # Transaction confirmation scanner (in progress)
     └── vault-signer/       # Vault transaction signer worker (in progress)
 ```
@@ -109,8 +109,8 @@ rustody/
 | `crates/rustody-chains` | Crate | **Active** | Blockchain provider abstractions and network adapters. |
 | `manager-api` | Service | **Active** | Tenant creation, API key generation, Vault key initialization. |
 | `tenant-api` | Service | **Active** | Tenant-authenticated address generation and retrieval. |
-| `evm-block-listener` | Service | **Active** | Subscribes to EVM block headers via WSS, fetches full txs, publishes to NATS. |
-| `evm-tx-parser` | Service | **Active** | Pulls blocks from NATS JetStream, filters against cached addresses. |
+| `evm-block-listener` | Service | **Active** | Subscribes to EVM block headers via WSS, publishes block hash/number to NATS. |
+| `evm-tx-parser` | Service | **Active** | Pulls block notifications from NATS, fetches transactions & logs, filters against tracked addresses. |
 | `tx-scanner` | Service | *Scaffold* | Background transaction confirmation and status tracker. |
 | `vault-signer` | Service | *Scaffold* | Outbound transaction assembly and Vault signing coordinator. |
 
@@ -160,8 +160,8 @@ NATS_URL=nats://localhost:4222
 VAULT_ADDR=http://127.0.0.1:8200
 VAULT_TOKEN=root
 
-# Manager API Admin Token (Bearer Auth)
-ADMIN_API_KEY=change_me_in_production_admin_token
+# Manager API Token (Bearer Auth)
+MANAGER_API_KEY=change_me_in_production_manager_token
 
 # EVM Node WebSocket URL
 EVM_WSS_URL=wss://eth-mainnet.g.alchemy.com/v2/your-api-key
@@ -222,7 +222,7 @@ Administrative creation of a new customer/tenant generates a unique UUID and an 
 
 ```bash
 curl -s -X POST http://localhost:8001/tenants \
-  -H "Authorization: Bearer change_me_in_production_admin_token" \
+  -H "Authorization: Bearer change_me_in_production_manager_token" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Acme Payments"
@@ -248,7 +248,7 @@ Before addresses can be derived for a tenant, the manager initializes the tenant
 
 ```bash
 curl -s -X POST http://localhost:8001/tenants/a1b2c3d4-e5f6-7890-abcd-ef1234567890/keys \
-  -H "Authorization: Bearer change_me_in_production_admin_token" \
+  -H "Authorization: Bearer change_me_in_production_manager_token" \
   -H "Content-Type: application/json" \
   -d '{
     "network_id": "evm"
@@ -292,8 +292,8 @@ The resulting address is stored in the `addresses` table and immediately tracked
 
 ### 4. Blockchain Ingestion & Address Tracking
 
-1. **`evm-block-listener`** detects new block headers via WebSocket, retrieves full transaction payloads, and publishes serialized `EvmBlockPayload` JSON messages to NATS under `evm.blocks.ethereum`.
-2. **`evm-tx-parser`** pulls messages from the stream, checks transaction `from` and `to` recipients against an in-memory TTL cache of tracked addresses, and processes relevant transfers.
+1. **`evm-block-listener`** detects new block headers via WebSocket without transactions and publishes lightweight `EvmBlockPayload` (block number and hash) messages to NATS under `evm.blocks.ethereum`.
+2. **`evm-tx-parser`** pulls block notifications from the stream, fetches the full block transactions and ERC-20 transfer logs from the EVM node, and checks them against an in-memory TTL cache of tracked addresses.
 
 ---
 

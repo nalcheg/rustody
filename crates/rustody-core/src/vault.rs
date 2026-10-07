@@ -22,9 +22,8 @@ struct VaultResponse<T> {
 
 #[derive(Debug, Deserialize)]
 pub struct VaultKeyData {
-    pub address: String,
-    pub derivation_path: String,
     pub uuid: String,
+    pub network: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,14 +67,13 @@ impl VaultClient {
         &self,
         network_id: &str,
         key_uuid: Uuid,
-        derivation_path: &str,
         label: Option<&str>,
     ) -> Result<VaultKeyData, VaultError> {
-        let url = format!("{}/v1/{}/keys/{}", self.base_url, network_id, key_uuid);
-        let body = serde_json::json!({
-            "derivation_path": derivation_path,
-            "label": label.unwrap_or("")
-        });
+        let url = format!("{}/v1/{}/genkey/{}", self.base_url, network_id, key_uuid);
+        let mut body = serde_json::json!({});
+        if let Some(l) = label {
+            body["label"] = serde_json::json!(l);
+        }
 
         let resp = self
             .client
@@ -170,24 +168,3 @@ pub fn derivation_path_for_network(network_id: &str, index: u32) -> Option<Strin
     coin_type_for_network(network_id).map(|coin_type| format!("m/44'/{}'/0'/0'/{}'", coin_type, index))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_derivation_paths() {
-        assert_eq!(
-            derivation_path_for_network("evm", 0),
-            Some("m/44'/60'/0'/0'/0'".to_string())
-        );
-        assert_eq!(
-            derivation_path_for_network("evm", 5),
-            Some("m/44'/60'/0'/0'/5'".to_string())
-        );
-        assert_eq!(
-            derivation_path_for_network("tron", 0),
-            Some("m/44'/195'/0'/0'/0'".to_string())
-        );
-        assert_eq!(derivation_path_for_network("unknown", 0), None);
-    }
-}

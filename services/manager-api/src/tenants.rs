@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
 };
 use rand::Rng;
-use rustody_core::{derivation_path_for_network, VaultClient, VaultError};
+use rustody_core::{VaultClient, VaultError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -63,10 +63,10 @@ fn generate_api_key() -> (String, String) {
     (api_key, api_key_hash)
 }
 
-fn verify_admin_auth(headers: &HeaderMap) -> bool {
-    let admin_key = env::var("ADMIN_API_KEY").unwrap_or_else(|_| "secret".into());
+fn verify_manager_auth(headers: &HeaderMap) -> bool {
+    let manager_key = env::var("MANAGER_API_KEY").unwrap_or_else(|_| "secret".into());
     let auth_header = headers.get("Authorization").and_then(|h| h.to_str().ok());
-    auth_header == Some(&format!("Bearer {}", admin_key))
+    auth_header == Some(&format!("Bearer {}", manager_key))
 }
 
 #[utoipa::path(
@@ -87,7 +87,7 @@ pub async fn create_tenant(
     headers: HeaderMap,
     Json(payload): Json<CreateTenantRequest>,
 ) -> Result<Json<CreateTenantResponse>, StatusCode> {
-    if !verify_admin_auth(&headers) {
+    if !verify_manager_auth(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -145,14 +145,13 @@ pub async fn create_tenant_key(
     headers: HeaderMap,
     Json(payload): Json<CreateTenantKeyRequest>,
 ) -> Result<Json<CreateTenantKeyResponse>, StatusCode> {
-    if !verify_admin_auth(&headers) {
+    if !verify_manager_auth(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let derivation_path = match derivation_path_for_network(&payload.network_id, 0) {
-        Some(path) => path,
-        None => return Err(StatusCode::BAD_REQUEST),
-    };
+    if rustody_core::coin_type_for_network(&payload.network_id).is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let tenant = sqlx::query!(
         r#"
@@ -177,7 +176,6 @@ pub async fn create_tenant_key(
         .create_key(
             &payload.network_id,
             tenant_id,
-            &derivation_path,
             Some(&tenant_record.name),
         )
         .await

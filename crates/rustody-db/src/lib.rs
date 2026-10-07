@@ -28,9 +28,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Запускает фикстуры (обычно только для dev/test окружения)
 pub async fn run_fixtures(pool: &PgPool) -> Result<(), DbError> {
-    // Выполняем SQL напрямую, не занося его в таблицу истории миграций
     let sql = include_str!("../fixtures/01_initial_data.sql");
     use sqlx::Executor;
     pool.execute(sql).await?;

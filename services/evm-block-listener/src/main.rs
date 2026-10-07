@@ -1,11 +1,9 @@
-use alloy::network::TransactionResponse;
 use alloy::providers::{Provider, ProviderBuilder, WsConnect};
-use alloy::rpc::types::BlockTransactionsKind;
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, stream::Config as StreamConfig};
 use dotenvy::dotenv;
 use futures::StreamExt;
-use rustody_core::{EvmBlockPayload, EvmTx};
+use rustody_core::EvmBlockPayload;
 use std::env;
 use tracing::{error, info};
 
@@ -62,42 +60,22 @@ async fn main() -> Result<()> {
         
         info!(block_number, block_hash = %block_hash, "New block header received");
 
-        match provider.get_block_by_hash(block_hash, BlockTransactionsKind::Full).await {
-            Ok(Some(block)) => {
-                let transactions = match block.transactions {
-                    alloy::rpc::types::BlockTransactions::Full(txs) => {
-                        txs.into_iter().map(|tx| EvmTx {
-                            hash: tx.tx_hash().to_string(),
-                            from: tx.from.to_string(),
-                            to: tx.to.map(|addr| addr.to_string()),
-                            value: tx.value.to_string(),
-                        }).collect()
-                    },
-                    _ => vec![],
-                };
+        let payload = EvmBlockPayload {
+            block_number,
+            block_hash: block_hash.to_string(),
+        };
 
-                let tx_count = transactions.len();
-                let payload = EvmBlockPayload {
-                    block_number,
-                    block_hash: block_hash.to_string(),
-                    transactions,
-                };
-
-                let json_payload = serde_json::to_vec(&payload)?;
-                let publish_subject = "evm.blocks.ethereum";
-                
-                match jetstream.publish(publish_subject.to_string(), json_payload.into()).await {
-                    Ok(ack) => {
-                        match ack.await {
-                            Ok(_) => info!(block_number, block_hash = %block_hash, tx_count, subject = %publish_subject, "Published block to NATS"),
-                            Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Failed to receive ack from NATS for block"),
-                        }
-                    },
-                    Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Failed to publish block to NATS"),
+        let json_payload = serde_json::to_vec(&payload)?;
+        let publish_subject = "evm.blocks.ethereum";
+        
+        match jetstream.publish(publish_subject.to_string(), json_payload.into()).await {
+            Ok(ack) => {
+                match ack.await {
+                    Ok(_) => info!(block_number, block_hash = %block_hash, subject = %publish_subject, "Published block hash to NATS"),
+                    Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Failed to receive ack from NATS for block"),
                 }
-            }
-            Ok(None) => error!(block_number, block_hash = %block_hash, "Block not found by hash"),
-            Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Error fetching full block"),
+            },
+            Err(e) => error!(block_number, block_hash = %block_hash, error = %e, "Failed to publish block to NATS"),
         }
     }
 

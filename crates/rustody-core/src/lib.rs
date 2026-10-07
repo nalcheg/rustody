@@ -25,8 +25,16 @@ pub struct EvmTx {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvmTokenTransfer {
+    pub hash: String,
+    pub token_address: String,
+    pub from: String,
+    pub to: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvmBlockPayload {
     pub block_number: u64,
     pub block_hash: String,
-    pub transactions: Vec<EvmTx>,
 }
