@@ -130,17 +130,18 @@ pub async fn create_address(
     })?
     .unwrap_or(0);
 
-    let derivation_path = match derivation_path_for_network(&payload.network_id, existing_count as u32) {
-        Some(path) => path,
-        None => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("Unsupported network_id: {}", payload.network_id),
-                }),
-            ));
-        }
-    };
+    let derivation_path =
+        match derivation_path_for_network(&payload.network_id, existing_count as u32) {
+            Some(path) => path,
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("Unsupported network_id: {}", payload.network_id),
+                    }),
+                ));
+            }
+        };
 
     let vault_resp = match state
         .vault
@@ -152,7 +153,8 @@ pub async fn create_address(
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
-                    error: "Extended key has not been initialized for this tenant and network".into(),
+                    error: "Extended key has not been initialized for this tenant and network"
+                        .into(),
                 }),
             ));
         }

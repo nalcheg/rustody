@@ -1,7 +1,8 @@
+use alloy::consensus::Transaction as _;
 use alloy::network::TransactionResponse;
 use alloy::primitives::B256;
-use alloy::providers::{Provider, ProviderBuilder, WsConnect};
-use alloy::rpc::types::{BlockTransactionsKind, Filter};
+use alloy::providers::{Provider, ProviderBuilder};
+use alloy::rpc::types::Filter;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
 use anyhow::{Context, Result};
@@ -38,29 +39,46 @@ async fn main() -> Result<()> {
 
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
     let db_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
-    let wss_url = env::var("EVM_WSS_URL").context("EVM_WSS_URL must be set")?;
+    let rpc_url = env::var("EVM_RPC_URL").unwrap_or_else(|_| {
+        let wss = env::var("EVM_WSS_URL").expect("EVM_RPC_URL or EVM_WSS_URL must be set");
+        if wss.starts_with("wss://") {
+            wss.replacen("wss://", "https://", 1)
+        } else if wss.starts_with("ws://") {
+            wss.replacen("ws://", "http://", 1)
+        } else {
+            wss
+        }
+    });
 
-    let pool = init_db_pool(&db_url).await.context("Failed to init DB pool")?;
+    let pool = init_db_pool(&db_url)
+        .await
+        .context("Failed to init DB pool")?;
     info!("Database pool initialized");
 
     info!("Running database migrations");
-    run_migrations(&pool).await.context("Failed to run DB migrations")?;
+    run_migrations(&pool)
+        .await
+        .context("Failed to run DB migrations")?;
 
     if env::var("RUN_FIXTURES").unwrap_or_default() == "true" {
         info!("Running database fixtures");
-        run_fixtures(&pool).await.context("Failed to run DB fixtures")?;
+        run_fixtures(&pool)
+            .await
+            .context("Failed to run DB fixtures")?;
     }
 
-    info!("Connecting to EVM WSS");
-    let ws = WsConnect::new(&wss_url);
-    let provider = ProviderBuilder::new().on_ws(ws).await?;
+    info!(url = %rpc_url, "Connecting to EVM RPC");
+    let provider = ProviderBuilder::new().connect(&rpc_url).await?;
 
     info!("Connecting to NATS");
     let nats_client = async_nats::connect(&nats_url).await?;
     let jetstream = jetstream::new(nats_client);
 
     let stream_name = "EVM_BLOCKS";
-    let stream = jetstream.get_stream(stream_name).await.context("Failed to get stream")?;
+    let stream = jetstream
+        .get_stream(stream_name)
+        .await
+        .context("Failed to get stream")?;
 
     let durable_name = "evm_tx_parser_worker";
     let filter_subject = "evm.blocks.*";
@@ -86,155 +104,162 @@ async fn main() -> Result<()> {
     info!("Waiting for block messages from NATS");
     while let Some(msg_result) = messages.next().await {
         match msg_result {
-            Ok(msg) => {
-                match serde_json::from_slice::<EvmBlockPayload>(&msg.payload) {
-                    Ok(payload) => {
-                        let block_number = payload.block_number;
-                        let block_hash_str = payload.block_hash;
-                        info!(block_number, block_hash = %block_hash_str, "Received block notification from NATS");
+            Ok(msg) => match serde_json::from_slice::<EvmBlockPayload>(&msg.payload) {
+                Ok(payload) => {
+                    let block_number = payload.block_number;
+                    let block_hash_str = payload.block_hash;
+                    info!(block_number, block_hash = %block_hash_str, "Received block notification from NATS");
 
-                        let block_hash = match B256::from_str(&block_hash_str) {
-                            Ok(hash) => hash,
-                            Err(e) => {
-                                error!(block_number, block_hash = %block_hash_str, error = %e, "Invalid block hash format, discarding message");
-                                let _ = msg.ack().await;
-                                continue;
+                    let block_hash = match B256::from_str(&block_hash_str) {
+                        Ok(hash) => hash,
+                        Err(e) => {
+                            error!(block_number, block_hash = %block_hash_str, error = %e, "Invalid block hash format, discarding message");
+                            let _ = msg.ack().await;
+                            continue;
+                        }
+                    };
+
+                    if last_address_refresh.elapsed() >= ADDRESS_CACHE_TTL {
+                        match get_tracked_addresses_by_network(&pool, "evm").await {
+                            Ok(updated) => {
+                                tracked_addresses = updated;
+                                last_address_refresh = Instant::now();
                             }
-                        };
+                            Err(e) => {
+                                error!(error = %e, "Failed to refresh tracked addresses from DB");
+                            }
+                        }
+                    }
 
-                        if last_address_refresh.elapsed() >= ADDRESS_CACHE_TTL {
-                            match get_tracked_addresses_by_network(&pool, "evm").await {
-                                Ok(updated) => {
-                                    tracked_addresses = updated;
-                                    last_address_refresh = Instant::now();
-                                }
-                                Err(e) => {
-                                    error!(error = %e, "Failed to refresh tracked addresses from DB");
+                    let block = match provider.get_block_by_hash(block_hash).full().await {
+                        Ok(Some(block)) => block,
+                        Ok(None) => {
+                            warn!(block_number, block_hash = %block_hash_str, "Block not found by hash");
+                            continue;
+                        }
+                        Err(e) => {
+                            error!(block_number, block_hash = %block_hash_str, error = %e, "Failed to fetch block from RPC");
+                            continue;
+                        }
+                    };
+
+                    let transactions: Vec<EvmTx> = match block.transactions {
+                        alloy::rpc::types::BlockTransactions::Full(txs) => txs
+                            .into_iter()
+                            .map(|tx| EvmTx {
+                                hash: tx.tx_hash().to_string(),
+                                from: tx.from().to_string(),
+                                to: tx.to().map(|addr| addr.to_string()),
+                                value: tx.value().to_string(),
+                            })
+                            .collect(),
+                        _ => vec![],
+                    };
+
+                    let mut token_transfers = vec![];
+                    let filter = Filter::new()
+                        .at_block_hash(block_hash)
+                        .event_signature(Transfer::SIGNATURE_HASH);
+
+                    match provider.get_logs(&filter).await {
+                        Ok(logs) => {
+                            for log in logs {
+                                if let Ok(decoded) = log.log_decode::<Transfer>() {
+                                    let tx_hash = log
+                                        .transaction_hash
+                                        .map(|h| h.to_string())
+                                        .unwrap_or_default();
+                                    token_transfers.push(EvmTokenTransfer {
+                                        hash: tx_hash,
+                                        token_address: log.address().to_string(),
+                                        from: decoded.inner.from.to_string(),
+                                        to: decoded.inner.to.to_string(),
+                                        value: decoded.inner.value.to_string(),
+                                    });
                                 }
                             }
                         }
+                        Err(e) => {
+                            error!(block_number, error = %e, "Failed to get logs for block");
+                        }
+                    }
 
-                        let block = match provider.get_block_by_hash(block_hash, BlockTransactionsKind::Full).await {
-                            Ok(Some(block)) => block,
-                            Ok(None) => {
-                                warn!(block_number, block_hash = %block_hash_str, "Block not found by hash");
-                                continue;
-                            }
-                            Err(e) => {
-                                error!(block_number, block_hash = %block_hash_str, error = %e, "Failed to fetch block from RPC");
-                                continue;
-                            }
-                        };
+                    let tx_count = transactions.len();
+                    let token_transfer_count = token_transfers.len();
+                    info!(
+                        block_number,
+                        tx_count,
+                        token_transfer_count,
+                        "Scanning block transactions and token transfers"
+                    );
 
-                        let transactions: Vec<EvmTx> = match block.transactions {
-                            alloy::rpc::types::BlockTransactions::Full(txs) => {
-                                txs.into_iter().map(|tx| EvmTx {
-                                    hash: tx.tx_hash().to_string(),
-                                    from: tx.from.to_string(),
-                                    to: tx.to.map(|addr| addr.to_string()),
-                                    value: tx.value.to_string(),
-                                }).collect()
-                            }
-                            _ => vec![],
-                        };
-
-                        let mut token_transfers = vec![];
-                        let filter = Filter::new()
-                            .at_block_hash(block_hash)
-                            .event_signature(Transfer::SIGNATURE_HASH);
-
-                        match provider.get_logs(&filter).await {
-                            Ok(logs) => {
-                                for log in logs {
-                                    if let Ok(decoded) = log.log_decode::<Transfer>() {
-                                        let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_default();
-                                        token_transfers.push(EvmTokenTransfer {
-                                            hash: tx_hash,
-                                            token_address: log.address().to_string(),
-                                            from: decoded.inner.from.to_string(),
-                                            to: decoded.inner.to.to_string(),
-                                            value: decoded.inner.value.to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                error!(block_number, error = %e, "Failed to get logs for block");
-                            }
+                    for tx in transactions {
+                        let from_lower = tx.from.to_lowercase();
+                        if tracked_addresses.contains(&from_lower) {
+                            info!(
+                                block_number,
+                                tx_hash = %tx.hash,
+                                from = %tx.from,
+                                value = %tx.value,
+                                direction = "from",
+                                "Found outgoing tx from tracked address"
+                            );
                         }
 
-                        let tx_count = transactions.len();
-                        let token_transfer_count = token_transfers.len();
-                        info!(block_number, tx_count, token_transfer_count, "Scanning block transactions and token transfers");
-
-                        for tx in transactions {
-                            let from_lower = tx.from.to_lowercase();
-                            if tracked_addresses.contains(&from_lower) {
-                                info!(
-                                    block_number,
-                                    tx_hash = %tx.hash,
-                                    from = %tx.from,
-                                    value = %tx.value,
-                                    direction = "from",
-                                    "Found outgoing tx from tracked address"
-                                );
-                            }
-
-                            if let Some(to) = &tx.to {
-                                let to_lower = to.to_lowercase();
-                                if tracked_addresses.contains(&to_lower) {
-                                    info!(
-                                        block_number,
-                                        tx_hash = %tx.hash,
-                                        to = %to,
-                                        value = %tx.value,
-                                        direction = "to",
-                                        "Found incoming tx on tracked address"
-                                    );
-                                }
-                            }
-                        }
-
-                        for transfer in token_transfers {
-                            let from_lower = transfer.from.to_lowercase();
-                            if tracked_addresses.contains(&from_lower) {
-                                info!(
-                                    block_number,
-                                    tx_hash = %transfer.hash,
-                                    token = %transfer.token_address,
-                                    from = %transfer.from,
-                                    value = %transfer.value,
-                                    direction = "from",
-                                    "Found outgoing ERC20 transfer from tracked address"
-                                );
-                            }
-
-                            let to_lower = transfer.to.to_lowercase();
+                        if let Some(to) = &tx.to {
+                            let to_lower = to.to_lowercase();
                             if tracked_addresses.contains(&to_lower) {
                                 info!(
                                     block_number,
-                                    tx_hash = %transfer.hash,
-                                    token = %transfer.token_address,
-                                    to = %transfer.to,
-                                    value = %transfer.value,
+                                    tx_hash = %tx.hash,
+                                    to = %to,
+                                    value = %tx.value,
                                     direction = "to",
-                                    "Found incoming ERC20 transfer on tracked address"
+                                    "Found incoming tx on tracked address"
                                 );
                             }
                         }
+                    }
 
-                        if let Err(e) = msg.ack().await {
-                            error!(block_number, error = %e, "Failed to ack message");
-                        } else {
-                            info!(block_number, tx_count, "Block processed and acked");
+                    for transfer in token_transfers {
+                        let from_lower = transfer.from.to_lowercase();
+                        if tracked_addresses.contains(&from_lower) {
+                            info!(
+                                block_number,
+                                tx_hash = %transfer.hash,
+                                token = %transfer.token_address,
+                                from = %transfer.from,
+                                value = %transfer.value,
+                                direction = "from",
+                                "Found outgoing ERC20 transfer from tracked address"
+                            );
+                        }
+
+                        let to_lower = transfer.to.to_lowercase();
+                        if tracked_addresses.contains(&to_lower) {
+                            info!(
+                                block_number,
+                                tx_hash = %transfer.hash,
+                                token = %transfer.token_address,
+                                to = %transfer.to,
+                                value = %transfer.value,
+                                direction = "to",
+                                "Found incoming ERC20 transfer on tracked address"
+                            );
                         }
                     }
-                    Err(e) => {
-                        error!(error = %e, "Failed to deserialize payload, acking invalid message to discard");
-                        let _ = msg.ack().await;
+
+                    if let Err(e) = msg.ack().await {
+                        error!(block_number, error = %e, "Failed to ack message");
+                    } else {
+                        info!(block_number, tx_count, "Block processed and acked");
                     }
                 }
-            }
+                Err(e) => {
+                    error!(error = %e, "Failed to deserialize payload, acking invalid message to discard");
+                    let _ = msg.ack().await;
+                }
+            },
             Err(e) => {
                 error!(error = %e, "Error receiving message from consumer");
             }

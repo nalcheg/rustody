@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use thiserror::Error;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 pub mod vault;
 pub use vault::{coin_type_for_network, derivation_path_for_network, VaultClient, VaultError};

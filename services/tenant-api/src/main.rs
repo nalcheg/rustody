@@ -1,4 +1,6 @@
 use axum::Router;
+use rustody_core::VaultClient;
+use rustody_db::init_db_pool;
 use std::env;
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
@@ -8,8 +10,6 @@ use utoipa::{
     Modify, OpenApi,
 };
 use utoipa_swagger_ui::SwaggerUi;
-use rustody_core::VaultClient;
-use rustody_db::init_db_pool;
 
 mod api;
 

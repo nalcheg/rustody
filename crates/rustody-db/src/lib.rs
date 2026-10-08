@@ -22,9 +22,7 @@ pub async fn init_db_pool(db_url: &str) -> Result<PgPool, DbError> {
 }
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
-    sqlx::migrate!("./migrations")
-        .run(pool)
-        .await?;
+    sqlx::migrate!("./migrations").run(pool).await?;
     Ok(())
 }
 
@@ -37,12 +35,13 @@ pub async fn run_fixtures(pool: &PgPool) -> Result<(), DbError> {
 
 pub async fn is_address_tracked(pool: &PgPool, address_hash: &str) -> Result<bool, DbError> {
     let address_lower = address_hash.to_lowercase();
-    
-    let row: Option<(String,)> = sqlx::query_as("SELECT address_hash FROM addresses WHERE LOWER(address_hash) = $1")
-        .bind(address_lower)
-        .fetch_optional(pool)
-        .await?;
-        
+
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT address_hash FROM addresses WHERE LOWER(address_hash) = $1")
+            .bind(address_lower)
+            .fetch_optional(pool)
+            .await?;
+
     Ok(row.is_some())
 }
 
@@ -50,12 +49,11 @@ pub async fn get_tracked_addresses_by_network(
     pool: &PgPool,
     network_id: &str,
 ) -> Result<std::collections::HashSet<String>, DbError> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT LOWER(address_hash) FROM addresses WHERE network_id = $1",
-    )
-    .bind(network_id)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT LOWER(address_hash) FROM addresses WHERE network_id = $1")
+            .bind(network_id)
+            .fetch_all(pool)
+            .await?;
 
     Ok(rows.into_iter().map(|(addr,)| addr).collect())
 }

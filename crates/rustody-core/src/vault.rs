@@ -56,7 +56,8 @@ impl VaultClient {
     }
 
     pub fn from_env() -> Self {
-        let base_url = std::env::var("VAULT_ADDR").unwrap_or_else(|_| "http://127.0.0.1:8200".to_string());
+        let base_url =
+            std::env::var("VAULT_ADDR").unwrap_or_else(|_| "http://127.0.0.1:8200".to_string());
         let token = std::env::var("VAULT_TOKEN")
             .or_else(|_| std::env::var("ROOT_TOKEN"))
             .unwrap_or_else(|_| "root".to_string());
@@ -87,8 +88,8 @@ impl VaultClient {
         let text = resp.text().await?;
 
         if status.is_success() {
-            let data: VaultResponse<VaultKeyData> = serde_json::from_str(&text)
-                .map_err(|e| VaultError::Api {
+            let data: VaultResponse<VaultKeyData> =
+                serde_json::from_str(&text).map_err(|e| VaultError::Api {
                     status,
                     message: format!("Failed to parse response: {}", e),
                 })?;
@@ -132,8 +133,8 @@ impl VaultClient {
         let text = resp.text().await?;
 
         if status.is_success() {
-            let data: VaultResponse<VaultAddressData> = serde_json::from_str(&text)
-                .map_err(|e| VaultError::Api {
+            let data: VaultResponse<VaultAddressData> =
+                serde_json::from_str(&text).map_err(|e| VaultError::Api {
                     status,
                     message: format!("Failed to parse response: {}", e),
                 })?;
@@ -165,6 +166,6 @@ pub fn coin_type_for_network(network_id: &str) -> Option<u32> {
 }
 
 pub fn derivation_path_for_network(network_id: &str, index: u32) -> Option<String> {
-    coin_type_for_network(network_id).map(|coin_type| format!("m/44'/{}'/0'/0'/{}'", coin_type, index))
+    coin_type_for_network(network_id)
+        .map(|coin_type| format!("m/44'/{}'/0'/0'/{}'", coin_type, index))
 }
-

@@ -173,11 +173,7 @@ pub async fn create_tenant_key(
 
     match state
         .vault
-        .create_key(
-            &payload.network_id,
-            tenant_id,
-            Some(&tenant_record.name),
-        )
+        .create_key(&payload.network_id, tenant_id, Some(&tenant_record.name))
         .await
     {
         Ok(_) => Ok(Json(CreateTenantKeyResponse {
