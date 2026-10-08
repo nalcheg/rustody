@@ -2151,6 +2151,7 @@ dependencies = [
  "alloy",
  "anyhow",
  "async-nats",
+ "chrono",
  "dotenvy",
  "futures",
  "rustody-core",

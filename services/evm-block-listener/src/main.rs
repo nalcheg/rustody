@@ -30,19 +30,24 @@ async fn main() -> Result<()> {
     let jetstream = jetstream::new(nats_client);
 
     let stream_name = "EVM_BLOCKS";
-    let subject = "evm.blocks.*";
 
     match jetstream
-        .create_stream(StreamConfig {
+        .get_or_create_stream(StreamConfig {
             name: stream_name.to_string(),
-            subjects: vec![subject.to_string()],
+            subjects: vec![
+                "schedules.evm.blocks.*".to_string(),
+                "evm.blocks.*".to_string(),
+            ],
+            max_age: std::time::Duration::from_secs(3600),
+            allow_message_schedules: true,
             ..Default::default()
         })
         .await
     {
-        Ok(_) => info!(stream = %stream_name, "Stream created or verified"),
+        Ok(_) => info!(stream = %stream_name, "Stream created or verified with max_age 1h"),
         Err(e) => {
-            info!(stream = %stream_name, error = %e, "Stream creation note (may already exist)")
+            error!(stream = %stream_name, error = %e, "Failed to create or get stream");
+            return Err(e.into());
         }
     }
 
@@ -66,10 +71,21 @@ async fn main() -> Result<()> {
         };
 
         let json_payload = serde_json::to_vec(&payload)?;
-        let publish_subject = "evm.blocks.ethereum";
+
+        let deliver_at = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let rfc3339_timestamp = chrono::DateTime::<chrono::Utc>::from(deliver_at).to_rfc3339();
+
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(
+            "Nats-Schedule",
+            format!("@at {}", rfc3339_timestamp).as_str(),
+        );
+        headers.insert("Nats-Schedule-Target", "evm.blocks.ethereum");
+
+        let publish_subject = format!("schedules.evm.blocks.{}", block_number);
 
         match jetstream
-            .publish(publish_subject.to_string(), json_payload.into())
+            .publish_with_headers(publish_subject.clone(), headers, json_payload.into())
             .await
         {
             Ok(ack) => match ack.await {

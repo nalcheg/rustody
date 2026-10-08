@@ -1,10 +1,7 @@
-use alloy::sol;
-use alloy::sol_types::SolEvent;
-
-sol! {
-    event Transfer(address indexed from, address indexed to, uint256 value);
-}
-
-fn main() {
-    let _ = Transfer::decode_log(&Default::default(), true);
+use async_nats::jetstream::stream::Config as StreamConfig;
+fn test() {
+    let _ = StreamConfig {
+        allow_msg_schedules: true,
+        ..Default::default()
+    };
 }

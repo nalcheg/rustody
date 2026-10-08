@@ -66,20 +66,32 @@ async fn main() -> Result<()> {
     let jetstream = jetstream::new(nats_client);
 
     let stream_name = "EVM_BLOCKS";
-    let stream = jetstream
-        .get_stream(stream_name)
-        .await
-        .context("Failed to get stream")?;
-
-    let durable_name = "evm_tx_parser_worker";
     let filter_subject = "evm.blocks.*";
-    info!(stream = %stream_name, durable = durable_name, filter_subject, "Creating Pull Consumer");
-    let consumer = stream
-        .create_consumer(ConsumerConfig {
-            durable_name: Some(durable_name.to_string()),
-            filter_subject: filter_subject.to_string(),
+    let stream = jetstream
+        .get_or_create_stream(async_nats::jetstream::stream::Config {
+            name: stream_name.to_string(),
+            subjects: vec![
+                "schedules.evm.blocks.*".to_string(),
+                filter_subject.to_string(),
+            ],
+            max_age: std::time::Duration::from_secs(3600),
+            allow_message_schedules: true,
             ..Default::default()
         })
+        .await
+        .context("Failed to get or create stream")?;
+
+    let durable_name = "evm_tx_parser_worker";
+    info!(stream = %stream_name, durable = durable_name, filter_subject, "Creating Pull Consumer");
+    let consumer = stream
+        .get_or_create_consumer(
+            durable_name,
+            ConsumerConfig {
+                durable_name: Some(durable_name.to_string()),
+                filter_subject: filter_subject.to_string(),
+                ..Default::default()
+            },
+        )
         .await?;
 
     let mut tracked_addresses = get_tracked_addresses_by_network(&pool, "evm").await?;
