@@ -3168,6 +3168,7 @@ dependencies = [
  "dotenvy",
  "hex",
  "rand 0.10.3",
+ "rustody-api-utils",
  "rustody-core",
  "rustody-db",
  "serde",
@@ -3178,7 +3179,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "utoipa",
- "utoipa-swagger-ui",
  "uuid",
 ]
 
@@ -4148,6 +4148,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustody-api-utils"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "dotenvy",
+ "hex",
+ "rustody-core",
+ "rustody-db",
+ "serde",
+ "sha2 0.11.0",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-swagger-ui",
+ "uuid",
+]
+
+[[package]]
 name = "rustody-chains"
 version = "0.1.0"
 dependencies = [
@@ -4983,18 +5006,16 @@ dependencies = [
  "anyhow",
  "axum",
  "dotenvy",
- "hex",
+ "rustody-api-utils",
  "rustody-core",
  "rustody-db",
  "serde",
- "sha2 0.11.0",
  "sqlx",
  "tokio",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
  "utoipa",
- "utoipa-swagger-ui",
  "uuid",
 ]
 

@@ -39,16 +39,7 @@ async fn main() -> Result<()> {
 
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
     let db_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
-    let rpc_url = env::var("EVM_RPC_URL").unwrap_or_else(|_| {
-        let wss = env::var("EVM_WSS_URL").expect("EVM_RPC_URL or EVM_WSS_URL must be set");
-        if wss.starts_with("wss://") {
-            wss.replacen("wss://", "https://", 1)
-        } else if wss.starts_with("ws://") {
-            wss.replacen("ws://", "http://", 1)
-        } else {
-            wss
-        }
-    });
+    let rpc_url = env::var("EVM_RPC").context("EVM_RPC must be set")?;
 
     let pool = init_db_pool(&db_url)
         .await

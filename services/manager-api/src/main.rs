@@ -1,15 +1,9 @@
 use axum::Router;
-use rustody_core::VaultClient;
-use rustody_db::init_db_pool;
-use std::env;
-use std::net::SocketAddr;
-use tower_http::trace::TraceLayer;
-use tracing::{info, Level};
+use rustody_api_utils::{bootstrap_api, create_app_state};
 use utoipa::{
     openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme},
     Modify, OpenApi,
 };
-use utoipa_swagger_ui::SwaggerUi;
 
 mod tenants;
 
@@ -38,7 +32,8 @@ impl Modify for SecurityAddon {
         tenants::CreateTenantRequest,
         tenants::CreateTenantResponse,
         tenants::CreateTenantKeyRequest,
-        tenants::CreateTenantKeyResponse
+        tenants::CreateTenantKeyResponse,
+        rustody_api_utils::ErrorResponse
     )),
     modifiers(&SecurityAddon)
 )]
@@ -46,38 +41,8 @@ struct ApiDoc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    let state = create_app_state().await?;
+    let manager_router = Router::new().merge(tenants::router(state));
 
-    tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .json()
-        .flatten_event(true)
-        .init();
-
-    let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let pool = init_db_pool(&db_url).await?;
-    let vault = VaultClient::from_env();
-
-    let state = tenants::AppState { pool, vault };
-    let mut manager_router = Router::new().merge(tenants::router(state));
-
-    let app_env = env::var("APP_ENV").unwrap_or_else(|_| "development".into());
-    if app_env != "prod" && app_env != "production" {
-        manager_router = manager_router
-            .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()));
-    }
-
-    manager_router = manager_router.layer(TraceLayer::new_for_http());
-
-    let manager_addr = SocketAddr::from(([0, 0, 0, 0], 8001));
-    let listener = tokio::net::TcpListener::bind(manager_addr).await?;
-
-    info!("Starting Manager API on {}", manager_addr);
-    if app_env != "prod" && app_env != "production" {
-        info!("Swagger UI available at http://{}/swagger-ui", manager_addr);
-    }
-
-    axum::serve(listener, manager_router).await.unwrap();
-
-    Ok(())
+    bootstrap_api("Manager API", 8001, manager_router, Some(ApiDoc::openapi())).await
 }

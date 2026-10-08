@@ -1,24 +1,15 @@
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
     routing::post,
     Json, Router,
 };
 use rand::Rng;
-use rustody_core::{VaultClient, VaultError};
+use rustody_api_utils::{AppError, AppState, ErrorResponse, ManagerAuth};
+use rustody_core::VaultError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
-use std::env;
-use tracing::error;
 use utoipa::ToSchema;
 use uuid::Uuid;
-
-#[derive(Clone)]
-pub struct AppState {
-    pub pool: PgPool,
-    pub vault: VaultClient,
-}
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -63,20 +54,14 @@ fn generate_api_key() -> (String, String) {
     (api_key, api_key_hash)
 }
 
-fn verify_manager_auth(headers: &HeaderMap) -> bool {
-    let manager_key = env::var("MANAGER_API_KEY").unwrap_or_else(|_| "secret".into());
-    let auth_header = headers.get("Authorization").and_then(|h| h.to_str().ok());
-    auth_header == Some(&format!("Bearer {}", manager_key))
-}
-
 #[utoipa::path(
     post,
     path = "/tenants",
     request_body = CreateTenantRequest,
     responses(
         (status = 200, description = "Tenant created successfully", body = CreateTenantResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 500, description = "Internal Server Error")
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 500, description = "Internal Server Error", body = ErrorResponse)
     ),
     security(
         ("bearerAuth" = [])
@@ -84,17 +69,13 @@ fn verify_manager_auth(headers: &HeaderMap) -> bool {
 )]
 pub async fn create_tenant(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    ManagerAuth: ManagerAuth,
     Json(payload): Json<CreateTenantRequest>,
-) -> Result<Json<CreateTenantResponse>, StatusCode> {
-    if !verify_manager_auth(&headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-
+) -> Result<Json<CreateTenantResponse>, AppError> {
     let (api_key, api_key_hash) = generate_api_key();
     let tenant_id = Uuid::new_v4();
 
-    let result = sqlx::query!(
+    sqlx::query!(
         r#"
         INSERT INTO tenants (id, name, parent_tenant_id, api_key_hash)
         VALUES ($1, $2, $3, $4)
@@ -105,19 +86,13 @@ pub async fn create_tenant(
         api_key_hash
     )
     .execute(&state.pool)
-    .await;
+    .await?;
 
-    match result {
-        Ok(_) => Ok(Json(CreateTenantResponse {
-            id: tenant_id,
-            name: payload.name,
-            api_key,
-        })),
-        Err(e) => {
-            error!(error = %e, "Failed to create tenant");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    Ok(Json(CreateTenantResponse {
+        id: tenant_id,
+        name: payload.name,
+        api_key,
+    }))
 }
 
 #[utoipa::path(
@@ -129,11 +104,11 @@ pub async fn create_tenant(
     request_body = CreateTenantKeyRequest,
     responses(
         (status = 200, description = "Tenant key created successfully", body = CreateTenantKeyResponse),
-        (status = 400, description = "Bad Request"),
-        (status = 401, description = "Unauthorized"),
-        (status = 404, description = "Tenant Not Found"),
-        (status = 409, description = "Key already exists"),
-        (status = 500, description = "Internal Server Error")
+        (status = 400, description = "Bad Request", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 404, description = "Tenant Not Found", body = ErrorResponse),
+        (status = 409, description = "Key already exists", body = ErrorResponse),
+        (status = 500, description = "Internal Server Error", body = ErrorResponse)
     ),
     security(
         ("bearerAuth" = [])
@@ -141,35 +116,23 @@ pub async fn create_tenant(
 )]
 pub async fn create_tenant_key(
     State(state): State<AppState>,
+    ManagerAuth: ManagerAuth,
     Path(tenant_id): Path<Uuid>,
-    headers: HeaderMap,
     Json(payload): Json<CreateTenantKeyRequest>,
-) -> Result<Json<CreateTenantKeyResponse>, StatusCode> {
-    if !verify_manager_auth(&headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-
+) -> Result<Json<CreateTenantKeyResponse>, AppError> {
     if rustody_core::coin_type_for_network(&payload.network_id).is_none() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError::BadRequest("Invalid network_id".into()));
     }
 
-    let tenant = sqlx::query!(
+    let tenant_record = sqlx::query!(
         r#"
         SELECT name FROM tenants WHERE id = $1
         "#,
         tenant_id
     )
     .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "Database query failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    let tenant_record = match tenant {
-        Some(record) => record,
-        None => return Err(StatusCode::NOT_FOUND),
-    };
+    .await?
+    .ok_or(AppError::NotFound)?;
 
     match state
         .vault
@@ -180,10 +143,7 @@ pub async fn create_tenant_key(
             tenant_id,
             status: "created".into(),
         })),
-        Err(VaultError::KeyAlreadyExists) => Err(StatusCode::CONFLICT),
-        Err(e) => {
-            error!(error = %e, "Failed to create key in vault");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        Err(VaultError::KeyAlreadyExists) => Err(AppError::Conflict("Key already exists".into())),
+        Err(e) => Err(AppError::Vault(e)),
     }
 }

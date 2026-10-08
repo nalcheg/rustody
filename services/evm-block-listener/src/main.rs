@@ -22,7 +22,7 @@ async fn main() -> Result<()> {
 
     dotenv().ok();
 
-    let wss_url = env::var("EVM_WSS_URL").context("EVM_WSS_URL must be set")?;
+    let wss_url = env::var("EVM_WS_SUBSCRIBER").context("EVM_WS_SUBSCRIBER must be set")?;
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
 
     info!("Connecting to NATS");

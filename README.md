@@ -136,8 +136,8 @@ Rustody delegates infrastructure state and real-time messaging to specialized ex
 - **Configured via:** `NATS_URL`
 
 ### Blockchain RPC / WebSocket
-- **Role:** Full EVM JSON-RPC node connection supporting WebSocket pub/sub for real-time `newHeads` block streaming and block fetching.
-- **Configured via:** `EVM_WSS_URL`
+- **Role:** Full EVM JSON-RPC node connections supporting WebSocket pub/sub for real-time `newHeads` block streaming (`evm-block-listener`) and RPC for transaction/log fetching (`evm-tx-parser`).
+- **Configured via:** `EVM_WS_SUBSCRIBER` and `EVM_RPC`
 
 ---
 
@@ -163,8 +163,11 @@ VAULT_TOKEN=root
 # Manager API Token (Bearer Auth)
 MANAGER_API_KEY=change_me_in_production_manager_token
 
-# EVM Node WebSocket URL
-EVM_WSS_URL=wss://eth-mainnet.g.alchemy.com/v2/your-api-key
+# EVM WebSocket Subscriber URL (for evm-block-listener)
+EVM_WS_SUBSCRIBER=wss://eth-mainnet.g.alchemy.com/v2/your-api-key
+
+# EVM RPC Endpoint URL (for evm-tx-parser)
+EVM_RPC=https://eth-mainnet.g.alchemy.com/v2/your-api-key
 
 # Load database seed fixtures on startup in evm-tx-parser (optional)
 RUN_FIXTURES=false

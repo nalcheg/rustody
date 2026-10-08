@@ -1,0 +1,23 @@
+[package]
+name = "rustody-api-utils"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { workspace = true }
+axum = "0.8.9"
+sqlx = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dotenvy = { workspace = true }
+uuid = { workspace = true }
+sha2 = "0.11.0"
+hex = "0.4.3"
+rustody-db = { version = "0.1.0", path = "../rustody-db" }
+rustody-core = { version = "0.1.0", path = "../rustody-core" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+utoipa-swagger-ui = { version = "10.0.1", features = ["axum"] }
+tower-http = { version = "0.7.1", features = ["trace"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
+anyhow = { workspace = true }

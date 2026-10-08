@@ -1,22 +1,9 @@
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    routing::post,
-    Json, Router,
-};
-use rustody_core::{derivation_path_for_network, VaultClient, VaultError};
+use axum::{extract::State, routing::post, Json, Router};
+use rustody_api_utils::{AppError, AppState, ErrorResponse, TenantAuth};
+use rustody_core::{derivation_path_for_network, VaultError};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sqlx::PgPool;
-use tracing::error;
 use utoipa::ToSchema;
 use uuid::Uuid;
-
-#[derive(Clone)]
-pub struct AppState {
-    pub pool: PgPool,
-    pub vault: VaultClient,
-}
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -35,60 +22,6 @@ pub struct CreateAddressResponse {
     pub address: String,
 }
 
-#[derive(Serialize, ToSchema)]
-pub struct ErrorResponse {
-    pub error: String,
-}
-
-async fn authenticate_tenant(
-    pool: &PgPool,
-    headers: &HeaderMap,
-) -> Result<Uuid, (StatusCode, Json<ErrorResponse>)> {
-    let api_key = headers
-        .get("X-API-Key")
-        .and_then(|h| h.to_str().ok())
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse {
-                    error: "Missing or invalid X-API-Key header".into(),
-                }),
-            )
-        })?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(api_key.as_bytes());
-    let api_key_hash = hex::encode(hasher.finalize());
-
-    let record = sqlx::query!(
-        r#"
-        SELECT id FROM tenants WHERE api_key_hash = $1
-        "#,
-        api_key_hash
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to query tenant authentication");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Internal server error".into(),
-            }),
-        )
-    })?;
-
-    match record {
-        Some(row) => Ok(row.id),
-        None => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "Invalid API key".into(),
-            }),
-        )),
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/addresses",
@@ -105,11 +38,9 @@ async fn authenticate_tenant(
 )]
 pub async fn create_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    TenantAuth(tenant_id): TenantAuth,
     Json(payload): Json<CreateAddressRequest>,
-) -> Result<Json<CreateAddressResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let tenant_id = authenticate_tenant(&state.pool, &headers).await?;
-
+) -> Result<Json<CreateAddressResponse>, AppError> {
     let existing_count: i64 = sqlx::query_scalar!(
         r#"
         SELECT COUNT(*) FROM addresses WHERE tenant_id = $1 AND network_id = $2
@@ -118,30 +49,13 @@ pub async fn create_address(
         payload.network_id
     )
     .fetch_one(&state.pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to query existing addresses count");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Database error".into(),
-            }),
-        )
-    })?
+    .await?
     .unwrap_or(0);
 
-    let derivation_path =
-        match derivation_path_for_network(&payload.network_id, existing_count as u32) {
-            Some(path) => path,
-            None => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: format!("Unsupported network_id: {}", payload.network_id),
-                    }),
-                ));
-            }
-        };
+    let derivation_path = derivation_path_for_network(&payload.network_id, existing_count as u32)
+        .ok_or_else(|| {
+        AppError::BadRequest(format!("Unsupported network_id: {}", payload.network_id))
+    })?;
 
     let vault_resp = match state
         .vault
@@ -150,23 +64,11 @@ pub async fn create_address(
     {
         Ok(data) => data,
         Err(VaultError::KeyNotFound) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "Extended key has not been initialized for this tenant and network"
-                        .into(),
-                }),
+            return Err(AppError::BadRequest(
+                "Extended key has not been initialized for this tenant and network".into(),
             ));
         }
-        Err(e) => {
-            error!(error = %e, "Failed to derive address in vault");
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: "Failed to derive address".into(),
-                }),
-            ));
-        }
+        Err(e) => return Err(AppError::Vault(e)),
     };
 
     let address_id = Uuid::new_v4();
@@ -183,16 +85,7 @@ pub async fn create_address(
         derivation_path
     )
     .execute(&state.pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "Failed to store address in database");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Failed to persist address".into(),
-            }),
-        )
-    })?;
+    .await?;
 
     Ok(Json(CreateAddressResponse {
         id: address_id,
