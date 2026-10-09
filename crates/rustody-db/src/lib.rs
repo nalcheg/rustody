@@ -57,3 +57,49 @@ pub async fn get_tracked_addresses_by_network(
 
     Ok(rows.into_iter().map(|(addr,)| addr).collect())
 }
+
+pub async fn get_tracked_addresses_map_by_network(
+    pool: &PgPool,
+    network_id: &str,
+) -> Result<std::collections::HashMap<String, uuid::Uuid>, DbError> {
+    let rows: Vec<(String, uuid::Uuid)> =
+        sqlx::query_as("SELECT LOWER(address_hash), id FROM addresses WHERE network_id = $1")
+            .bind(network_id)
+            .fetch_all(pool)
+            .await?;
+
+    Ok(rows.into_iter().collect())
+}
+pub use models::{IngressTransaction, EgressTransaction};
+
+pub async fn insert_ingress_transaction<'a, E>(
+    executor: E,
+    tx: IngressTransaction,
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'a, Database = sqlx::Postgres>,
+{
+    sqlx::query(
+        r#"
+        INSERT INTO ingress_transactions (
+            id, chain_id, address_id, tx_hash, amount, asset_id, block_number, status, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::transaction_status, $9)
+        ON CONFLICT (chain_id, tx_hash, address_id, asset_id) DO NOTHING
+        "#,
+    )
+    .bind(tx.id)
+    .bind(tx.chain_id)
+    .bind(tx.address_id)
+    .bind(tx.tx_hash)
+    .bind(tx.amount)
+    .bind(tx.asset_id)
+    .bind(tx.block_number)
+    .bind(tx.status)
+    .bind(tx.created_at)
+    .execute(executor)
+    .await?;
+
+    Ok(())
+}
+

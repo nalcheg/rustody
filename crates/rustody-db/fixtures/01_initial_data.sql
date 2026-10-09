@@ -13,21 +13,24 @@ VALUES ('btc', 'btc', 'Bitcoin'),
        ('eth-sepolia', 'evm', 'Ethereum Sepolia'),
        ('polygon', 'evm', 'Polygon'),
        ('polygon-amoy', 'evm', 'Polygon Amoy'),
+       ('tron', 'tron', 'TRON'),
        ('tron-nile', 'tron', 'TRON Nile')
 ON CONFLICT (id) DO UPDATE
 SET network_id = EXCLUDED.network_id,
     name = EXCLUDED.name;
 
-INSERT INTO assets (id, chain_id, asset_type, address, symbol, decimals)
-VALUES ('eth:eth', 'eth', 'native', 'native', 'ETH', 18),
-       ('eth-sepolia:eth', 'eth-sepolia', 'native', 'native', 'ETH', 18),
-       ('polygon:pol', 'polygon', 'native', 'native', 'POL', 18),
-       ('polygon-amoy:pol', 'polygon-amoy', 'native', 'native', 'POL', 18),
-       ('btc:btc', 'btc', 'native', 'native', 'BTC', 8),
-       ('tron-nile:trx', 'tron-nile', 'native', 'native', 'TRX', 6)
-ON CONFLICT (id) DO UPDATE
-SET chain_id = EXCLUDED.chain_id,
-    asset_type = EXCLUDED.asset_type,
-    address = EXCLUDED.address,
+INSERT INTO assets (id, chain_id, contract_address, symbol, decimals)
+VALUES ('eth', 'eth', NULL, 'ETH', 18),
+       ('eth', 'eth-sepolia', NULL, 'ETH', 18),
+       ('pol', 'polygon', NULL, 'POL', 18),
+       ('pol', 'polygon-amoy', NULL, 'POL', 18),
+       ('btc', 'btc', NULL, 'BTC', 8),
+       ('btc', 'btc-testnet3', NULL, 'BTC', 8),
+       ('btc', 'btc-testnet4', NULL, 'BTC', 8),
+       ('trx', 'tron', NULL, 'TRX', 6),
+       ('trx', 'tron-nile', NULL, 'TRX', 6),
+       ('mtk000', 'eth-sepolia', '0x65F1C26Ee920606D3A1Fd492A0628A22b99226EB', 'MTK000', 18)
+ON CONFLICT (id, chain_id) DO UPDATE
+SET contract_address = EXCLUDED.contract_address,
     symbol = EXCLUDED.symbol,
     decimals = EXCLUDED.decimals;

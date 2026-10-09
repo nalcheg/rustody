@@ -22,21 +22,28 @@ async fn main() -> Result<()> {
 
     dotenv().ok();
 
-    let wss_url = env::var("EVM_WS_SUBSCRIBER").context("EVM_WS_SUBSCRIBER must be set")?;
+    let chain_id = env::args().nth(1).unwrap_or_else(|| {
+        eprintln!("Usage: evm-block-listener <chain_id>");
+        std::process::exit(1);
+    });
+
+    let env_prefix = chain_id.to_uppercase().replace('-', "_");
+    let ws_env_key = format!("{}_WS", env_prefix);
+    let wss_url = env::var(&ws_env_key).with_context(|| format!("{ws_env_key} must be set"))?;
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
 
     info!("Connecting to NATS");
     let nats_client = async_nats::connect(&nats_url).await?;
     let jetstream = jetstream::new(nats_client);
 
-    let stream_name = "EVM_BLOCKS";
+    let stream_name = format!("EVM_BLOCKS_{}", env_prefix);
 
     match jetstream
         .get_or_create_stream(StreamConfig {
             name: stream_name.to_string(),
             subjects: vec![
-                "schedules.evm.blocks.*".to_string(),
-                "evm.blocks.*".to_string(),
+                format!("schedules.evm.blocks.{}.*", chain_id),
+                format!("evm.blocks.{}", chain_id),
             ],
             max_age: std::time::Duration::from_secs(3600),
             allow_message_schedules: true,
@@ -80,9 +87,12 @@ async fn main() -> Result<()> {
             "Nats-Schedule",
             format!("@at {}", rfc3339_timestamp).as_str(),
         );
-        headers.insert("Nats-Schedule-Target", "evm.blocks.ethereum");
+        headers.insert(
+            "Nats-Schedule-Target",
+            format!("evm.blocks.{}", chain_id).as_str(),
+        );
 
-        let publish_subject = format!("schedules.evm.blocks.{}", block_number);
+        let publish_subject = format!("schedules.evm.blocks.{}.{}", chain_id, block_number);
 
         match jetstream
             .publish_with_headers(publish_subject.clone(), headers, json_payload.into())

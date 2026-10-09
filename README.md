@@ -208,11 +208,11 @@ cargo run --bin manager-api
 # 2. Run the client-facing Tenant API (Port 8000)
 cargo run --bin tenant-api
 
-# 3. Run the EVM Block Listener (ingests from RPC into NATS)
-cargo run --bin evm-block-listener
+# 3. Run the EVM Block Listener (ingests from RPC into NATS for a specific chain)
+cargo run --bin evm-block-listener <chain_id>
 
-# 4. Run the EVM Transaction Parser (filters NATS stream against DB)
-cargo run --bin evm-tx-parser
+# 4. Run the EVM Transaction Parser (filters NATS stream against DB for a specific chain)
+cargo run --bin evm-tx-parser <chain_id>
 ```
 
 ---
@@ -320,7 +320,6 @@ Per the architecture rules, schema migrations reside strictly in `crates/rustody
 Location: `crates/rustody-db/migrations/`
 
 ```sql
-CREATE TYPE transaction_direction AS ENUM ('INGRESS', 'EGRESS');
 CREATE TYPE transaction_status AS ENUM ('PENDING', 'CONFIRMED', 'FAILED', 'DROPPED', 'REPLACED');
 
 CREATE TABLE tenants (
@@ -367,13 +366,13 @@ CREATE TABLE chains (
 );
 
 CREATE TABLE assets (
-    id VARCHAR(64) PRIMARY KEY,
+    id VARCHAR(64) NOT NULL,
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
-    asset_type VARCHAR(50) NOT NULL,
-    address VARCHAR(255) NOT NULL,
+    contract_address VARCHAR(255),
     symbol VARCHAR(50) NOT NULL,
     decimals INTEGER NOT NULL,
-    UNIQUE(chain_id, address)
+    PRIMARY KEY (id, chain_id),
+    UNIQUE NULLS NOT DISTINCT (chain_id, contract_address)
 );
 
 CREATE TABLE addresses (
@@ -388,30 +387,48 @@ CREATE TABLE addresses (
 CREATE INDEX idx_addresses_tenant_id ON addresses(tenant_id);
 CREATE INDEX idx_addresses_hash ON addresses(address_hash);
 
-CREATE TABLE transactions (
+CREATE TABLE ingress_transactions (
     id UUID PRIMARY KEY,
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
     address_id UUID NOT NULL REFERENCES addresses(id),
     tx_hash VARCHAR(255) NOT NULL,
-    direction transaction_direction NOT NULL,
     amount NUMERIC(78, 0) NOT NULL,
-    asset_id VARCHAR(64) NOT NULL REFERENCES assets(id),
+    asset_id VARCHAR(64) NOT NULL,
     block_number BIGINT,
     status transaction_status NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-    UNIQUE(chain_id, tx_hash, direction)
+    FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id),
+    UNIQUE (chain_id, tx_hash, address_id, asset_id)
 );
-CREATE INDEX idx_transactions_address_id ON transactions(address_id);
-CREATE INDEX idx_transactions_tx_hash ON transactions(tx_hash);
-CREATE INDEX idx_transactions_chain_asset ON transactions(chain_id, asset_id);
+CREATE INDEX idx_ingress_transactions_address_id ON ingress_transactions(address_id);
+CREATE INDEX idx_ingress_transactions_tx_hash ON ingress_transactions(tx_hash);
+CREATE INDEX idx_ingress_transactions_chain_asset ON ingress_transactions(chain_id, asset_id);
+
+CREATE TABLE egress_transactions (
+    id UUID PRIMARY KEY,
+    chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
+    address_id UUID NOT NULL REFERENCES addresses(id),
+    tx_hash VARCHAR(255) NOT NULL,
+    amount NUMERIC(78, 0) NOT NULL,
+    asset_id VARCHAR(64) NOT NULL,
+    block_number BIGINT,
+    status transaction_status NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id),
+    UNIQUE (chain_id, tx_hash, address_id, asset_id)
+);
+CREATE INDEX idx_egress_transactions_address_id ON egress_transactions(address_id);
+CREATE INDEX idx_egress_transactions_tx_hash ON egress_transactions(tx_hash);
+CREATE INDEX idx_egress_transactions_chain_asset ON egress_transactions(chain_id, asset_id);
 
 CREATE TABLE balances (
     id UUID PRIMARY KEY,
     address_id UUID NOT NULL REFERENCES addresses(id),
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
-    asset_id VARCHAR(64) NOT NULL REFERENCES assets(id),
+    asset_id VARCHAR(64) NOT NULL,
     balance NUMERIC(78, 0) NOT NULL DEFAULT 0,
     updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id),
     UNIQUE(address_id, chain_id, asset_id)
 );
 CREATE INDEX idx_balances_address_id ON balances(address_id);
@@ -442,17 +459,18 @@ ON CONFLICT (id) DO UPDATE
 SET network_id = EXCLUDED.network_id,
     name = EXCLUDED.name;
 
-INSERT INTO assets (id, chain_id, asset_type, address, symbol, decimals)
-VALUES ('eth:eth', 'eth', 'native', 'native', 'ETH', 18),
-       ('eth-sepolia:eth', 'eth-sepolia', 'native', 'native', 'ETH', 18),
-       ('polygon:pol', 'polygon', 'native', 'native', 'POL', 18),
-       ('polygon-amoy:pol', 'polygon-amoy', 'native', 'native', 'POL', 18),
-       ('btc:btc', 'btc', 'native', 'native', 'BTC', 8),
-       ('tron-nile:trx', 'tron-nile', 'native', 'native', 'TRX', 6)
-ON CONFLICT (id) DO UPDATE
-SET chain_id = EXCLUDED.chain_id,
-    asset_type = EXCLUDED.asset_type,
-    address = EXCLUDED.address,
+INSERT INTO assets (id, chain_id, contract_address, symbol, decimals)
+VALUES ('eth', 'eth', NULL, 'ETH', 18),
+       ('eth', 'eth-sepolia', NULL, 'ETH', 18),
+       ('pol', 'polygon', NULL, 'POL', 18),
+       ('pol', 'polygon-amoy', NULL, 'POL', 18),
+       ('btc', 'btc', NULL, 'BTC', 8),
+       ('btc', 'btc-testnet3', NULL, 'BTC', 8),
+       ('btc', 'btc-testnet4', NULL, 'BTC', 8),
+       ('trx', 'tron', NULL, 'TRX', 6),
+       ('trx', 'tron-nile', NULL, 'TRX', 6)
+ON CONFLICT (id, chain_id) DO UPDATE
+SET contract_address = EXCLUDED.contract_address,
     symbol = EXCLUDED.symbol,
     decimals = EXCLUDED.decimals;
 ```

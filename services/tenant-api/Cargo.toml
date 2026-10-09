@@ -7,14 +7,9 @@ edition = "2021"
 tokio = { workspace = true }
 anyhow = { workspace = true }
 axum = "0.8.9"
-tower-http = { version = "0.7.1", features = ["trace", "cors"] }
 uuid.workspace = true
 serde.workspace = true
 sqlx.workspace = true
-tracing.workspace = true
-dotenvy.workspace = true
-tracing-subscriber.workspace = true
-rustody-db = { version = "0.1.0", path = "../../crates/rustody-db" }
 rustody-core = { version = "0.1.0", path = "../../crates/rustody-core" }
 rustody-api-utils = { version = "0.1.0", path = "../../crates/rustody-api-utils" }
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }

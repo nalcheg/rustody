@@ -7,14 +7,23 @@ use alloy::sol;
 use alloy::sol_types::SolEvent;
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, consumer::pull::Config as ConsumerConfig};
+use bigdecimal::BigDecimal;
 use dotenvy::dotenv;
 use futures::StreamExt;
 use rustody_core::{EvmBlockPayload, EvmTokenTransfer, EvmTx};
-use rustody_db::{get_tracked_addresses_by_network, init_db_pool, run_fixtures, run_migrations};
+use rustody_db::{
+    get_tracked_addresses_map_by_network, init_db_pool, insert_ingress_transaction,
+    run_fixtures, run_migrations, IngressTransaction,
+};
 use std::env;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
+use uuid::Uuid;
+
+mod assets;
+use assets::{start_asset_listener, AssetMap};
 
 sol! {
     event Transfer(address indexed from, address indexed to, uint256 value);
@@ -37,9 +46,16 @@ async fn main() -> Result<()> {
 
     dotenv().ok();
 
+    let chain_id = env::args().nth(1).unwrap_or_else(|| {
+        eprintln!("Usage: evm-tx-parser <chain_id>");
+        std::process::exit(1);
+    });
+
+    let env_prefix = chain_id.to_uppercase().replace('-', "_");
+    let rpc_env_key = format!("{}_RPC", env_prefix);
+    let rpc_url = env::var(&rpc_env_key).with_context(|| format!("{rpc_env_key} must be set"))?;
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
     let db_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
-    let rpc_url = env::var("EVM_RPC").context("EVM_RPC must be set")?;
 
     let pool = init_db_pool(&db_url)
         .await
@@ -58,6 +74,9 @@ async fn main() -> Result<()> {
             .context("Failed to run DB fixtures")?;
     }
 
+    let tracked_assets: AssetMap = Arc::new(dashmap::DashMap::new());
+    start_asset_listener(pool.clone(), chain_id.clone(), tracked_assets.clone()).await?;
+
     info!(url = %rpc_url, "Connecting to EVM RPC");
     let provider = ProviderBuilder::new().connect(&rpc_url).await?;
 
@@ -65,14 +84,14 @@ async fn main() -> Result<()> {
     let nats_client = async_nats::connect(&nats_url).await?;
     let jetstream = jetstream::new(nats_client);
 
-    let stream_name = "EVM_BLOCKS";
-    let filter_subject = "evm.blocks.*";
+    let stream_name = format!("EVM_BLOCKS_{}", env_prefix);
+    let filter_subject = format!("evm.blocks.{}", chain_id);
     let stream = jetstream
         .get_or_create_stream(async_nats::jetstream::stream::Config {
             name: stream_name.to_string(),
             subjects: vec![
-                "schedules.evm.blocks.*".to_string(),
-                filter_subject.to_string(),
+                format!("schedules.evm.blocks.{}.*", chain_id),
+                filter_subject.clone(),
             ],
             max_age: std::time::Duration::from_secs(3600),
             allow_message_schedules: true,
@@ -81,20 +100,29 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to get or create stream")?;
 
-    let durable_name = "evm_tx_parser_worker";
-    info!(stream = %stream_name, durable = durable_name, filter_subject, "Creating Pull Consumer");
+    let durable_name = format!("evm_tx_parser_worker_{}", env_prefix);
+    info!(stream = %stream_name, durable = %durable_name, filter_subject, "Creating Pull Consumer");
     let consumer = stream
         .get_or_create_consumer(
-            durable_name,
+            &durable_name,
             ConsumerConfig {
-                durable_name: Some(durable_name.to_string()),
+                durable_name: Some(durable_name.clone()),
                 filter_subject: filter_subject.to_string(),
                 ..Default::default()
             },
         )
         .await?;
 
-    let mut tracked_addresses = get_tracked_addresses_by_network(&pool, "evm").await?;
+    let native_asset_id: String = sqlx::query_scalar(
+        "SELECT id FROM assets WHERE chain_id = $1 AND contract_address IS NULL AND deleted_at IS NULL",
+    )
+    .bind(&chain_id)
+    .fetch_one(&pool)
+    .await
+    .with_context(|| format!("Failed to find native asset for chain_id '{chain_id}'"))?;
+    info!(chain_id = %chain_id, native_asset_id = %native_asset_id, "Resolved native asset");
+
+    let mut tracked_addresses = get_tracked_addresses_map_by_network(&pool, "evm").await?;
     let mut last_address_refresh = Instant::now();
     info!(
         count = tracked_addresses.len(),
@@ -123,7 +151,7 @@ async fn main() -> Result<()> {
                     };
 
                     if last_address_refresh.elapsed() >= ADDRESS_CACHE_TTL {
-                        match get_tracked_addresses_by_network(&pool, "evm").await {
+                        match get_tracked_addresses_map_by_network(&pool, "evm").await {
                             Ok(updated) => {
                                 tracked_addresses = updated;
                                 last_address_refresh = Instant::now();
@@ -160,9 +188,19 @@ async fn main() -> Result<()> {
                     };
 
                     let mut token_transfers = vec![];
-                    let filter = Filter::new()
+                    
+                    let asset_addresses: Vec<alloy::primitives::Address> = tracked_assets
+                        .iter()
+                        .filter_map(|kv| alloy::primitives::Address::from_str(kv.key()).ok())
+                        .collect();
+
+                    let mut filter = Filter::new()
                         .at_block_hash(block_hash)
                         .event_signature(Transfer::SIGNATURE_HASH);
+                        
+                    if !asset_addresses.is_empty() {
+                        filter = filter.address(asset_addresses);
+                    }
 
                     match provider.get_logs(&filter).await {
                         Ok(logs) => {
@@ -198,7 +236,7 @@ async fn main() -> Result<()> {
 
                     for tx in transactions {
                         let from_lower = tx.from.to_lowercase();
-                        if tracked_addresses.contains(&from_lower) {
+                        if tracked_addresses.contains_key(&from_lower) {
                             info!(
                                 block_number,
                                 tx_hash = %tx.hash,
@@ -211,7 +249,7 @@ async fn main() -> Result<()> {
 
                         if let Some(to) = &tx.to {
                             let to_lower = to.to_lowercase();
-                            if tracked_addresses.contains(&to_lower) {
+                            if let Some(&address_id) = tracked_addresses.get(&to_lower) {
                                 info!(
                                     block_number,
                                     tx_hash = %tx.hash,
@@ -220,17 +258,50 @@ async fn main() -> Result<()> {
                                     direction = "to",
                                     "Found incoming tx on tracked address"
                                 );
+
+                                match BigDecimal::from_str(&tx.value) {
+                                    Ok(amount) => {
+                                        let ingress_tx = IngressTransaction {
+                                            id: Uuid::new_v4(),
+                                            chain_id: chain_id.clone(),
+                                            address_id,
+                                            tx_hash: tx.hash.clone(),
+                                            amount,
+                                            asset_id: native_asset_id.clone(),
+                                            block_number: Some(block_number as i64),
+                                            status: "CONFIRMED".to_string(),
+                                            created_at: chrono::Utc::now().naive_utc(),
+                                        };
+
+                                        if let Err(e) = insert_ingress_transaction(&pool, ingress_tx).await {
+                                            error!(tx_hash = %tx.hash, error = %e, "Failed to insert ingress transaction");
+                                        } else {
+                                            info!(tx_hash = %tx.hash, "Persisted incoming tx to ingress_transactions");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        error!(tx_hash = %tx.hash, value = %tx.value, error = %e, "Failed to parse tx value as BigDecimal");
+                                    }
+                                }
                             }
                         }
                     }
 
                     for transfer in token_transfers {
+                        let token_lower = transfer.token_address.to_lowercase();
+                        let asset_meta = match tracked_assets.get(&token_lower) {
+                            Some(meta) => meta.clone(),
+                            None => continue,
+                        };
+                        
                         let from_lower = transfer.from.to_lowercase();
-                        if tracked_addresses.contains(&from_lower) {
+                        if tracked_addresses.contains_key(&from_lower) {
                             info!(
                                 block_number,
                                 tx_hash = %transfer.hash,
                                 token = %transfer.token_address,
+                                asset_id = %asset_meta.id,
+                                symbol = %asset_meta.symbol,
                                 from = %transfer.from,
                                 value = %transfer.value,
                                 direction = "from",
@@ -239,16 +310,43 @@ async fn main() -> Result<()> {
                         }
 
                         let to_lower = transfer.to.to_lowercase();
-                        if tracked_addresses.contains(&to_lower) {
+                        if let Some(&address_id) = tracked_addresses.get(&to_lower) {
                             info!(
                                 block_number,
                                 tx_hash = %transfer.hash,
                                 token = %transfer.token_address,
+                                asset_id = %asset_meta.id,
+                                symbol = %asset_meta.symbol,
                                 to = %transfer.to,
                                 value = %transfer.value,
                                 direction = "to",
                                 "Found incoming ERC20 transfer on tracked address"
                             );
+
+                            match BigDecimal::from_str(&transfer.value) {
+                                Ok(amount) => {
+                                    let ingress_tx = IngressTransaction {
+                                        id: Uuid::new_v4(),
+                                        chain_id: chain_id.clone(),
+                                        address_id,
+                                        tx_hash: transfer.hash.clone(),
+                                        amount,
+                                        asset_id: asset_meta.id.clone(),
+                                        block_number: Some(block_number as i64),
+                                        status: "CONFIRMED".to_string(),
+                                        created_at: chrono::Utc::now().naive_utc(),
+                                    };
+
+                                    if let Err(e) = insert_ingress_transaction(&pool, ingress_tx).await {
+                                        error!(tx_hash = %transfer.hash, error = %e, "Failed to insert ingress ERC20 transaction");
+                                    } else {
+                                        info!(tx_hash = %transfer.hash, "Persisted incoming ERC20 transfer to ingress_transactions");
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(tx_hash = %transfer.hash, value = %transfer.value, error = %e, "Failed to parse transfer value as BigDecimal");
+                                }
+                            }
                         }
                     }
 

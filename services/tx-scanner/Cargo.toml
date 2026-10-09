@@ -6,4 +6,3 @@ edition = "2021"
 [dependencies]
 tokio = { workspace = true }
 anyhow = { workspace = true }
-rustody-chains = { path = "../../crates/rustody-chains" }

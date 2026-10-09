@@ -31,8 +31,7 @@ pub struct Chain {
 pub struct Asset {
     pub id: String,
     pub chain_id: String,
-    pub asset_type: String,
-    pub address: String,
+    pub contract_address: Option<String>,
     pub symbol: String,
     pub decimals: i32,
 }
@@ -47,14 +46,28 @@ pub struct Address {
     pub created_at: NaiveDateTime,
 }
 
+use sqlx::types::BigDecimal;
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct Transaction {
+pub struct IngressTransaction {
     pub id: Uuid,
     pub chain_id: String,
     pub address_id: Uuid,
     pub tx_hash: String,
-    pub direction: String,
-    pub amount: Decimal,
+    pub amount: BigDecimal,
+    pub asset_id: String,
+    pub block_number: Option<i64>,
+    pub status: String,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EgressTransaction {
+    pub id: Uuid,
+    pub chain_id: String,
+    pub address_id: Uuid,
+    pub tx_hash: String,
+    pub amount: BigDecimal,
     pub asset_id: String,
     pub block_number: Option<i64>,
     pub status: String,
