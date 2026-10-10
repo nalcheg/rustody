@@ -13,13 +13,14 @@ thiserror = "2"
 anyhow = "1"
 async-trait = "0.1"
 alloy = { version = "2.5", features = ["full"] }
+alloy-consensus = "2.5"
 async-nats = "0.50"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "migrate", "uuid", "chrono", "rust_decimal", "bigdecimal"] }
 dotenvy = "0.15"
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-uuid = { version = "1.27", features = ["v4", "serde"] }
+uuid = { version = "1.28", features = ["v4", "serde"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 rust_decimal = { version = "1.43", features = ["db-postgres"] }
 bigdecimal = { version = "0.4", features = ["serde"] }

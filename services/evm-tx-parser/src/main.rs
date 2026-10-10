@@ -12,8 +12,8 @@ use dotenvy::dotenv;
 use futures::StreamExt;
 use rustody_core::{EvmBlockPayload, EvmTokenTransfer, EvmTx};
 use rustody_db::{
-    get_tracked_addresses_map_by_network, init_db_pool, insert_ingress_transaction,
-    run_fixtures, run_migrations, IngressTransaction,
+    get_tracked_addresses_map_by_network, init_db_pool, insert_ingress_transaction, run_fixtures,
+    run_migrations, IngressTransaction,
 };
 use std::env;
 use std::str::FromStr;
@@ -188,7 +188,7 @@ async fn main() -> Result<()> {
                     };
 
                     let mut token_transfers = vec![];
-                    
+
                     let asset_addresses: Vec<alloy::primitives::Address> = tracked_assets
                         .iter()
                         .filter_map(|kv| alloy::primitives::Address::from_str(kv.key()).ok())
@@ -197,7 +197,7 @@ async fn main() -> Result<()> {
                     let mut filter = Filter::new()
                         .at_block_hash(block_hash)
                         .event_signature(Transfer::SIGNATURE_HASH);
-                        
+
                     if !asset_addresses.is_empty() {
                         filter = filter.address(asset_addresses);
                     }
@@ -273,7 +273,9 @@ async fn main() -> Result<()> {
                                             created_at: chrono::Utc::now().naive_utc(),
                                         };
 
-                                        if let Err(e) = insert_ingress_transaction(&pool, ingress_tx).await {
+                                        if let Err(e) =
+                                            insert_ingress_transaction(&pool, ingress_tx).await
+                                        {
                                             error!(tx_hash = %tx.hash, error = %e, "Failed to insert ingress transaction");
                                         } else {
                                             info!(tx_hash = %tx.hash, "Persisted incoming tx to ingress_transactions");
@@ -293,7 +295,7 @@ async fn main() -> Result<()> {
                             Some(meta) => meta.clone(),
                             None => continue,
                         };
-                        
+
                         let from_lower = transfer.from.to_lowercase();
                         if tracked_addresses.contains_key(&from_lower) {
                             info!(
@@ -337,7 +339,9 @@ async fn main() -> Result<()> {
                                         created_at: chrono::Utc::now().naive_utc(),
                                     };
 
-                                    if let Err(e) = insert_ingress_transaction(&pool, ingress_tx).await {
+                                    if let Err(e) =
+                                        insert_ingress_transaction(&pool, ingress_tx).await
+                                    {
                                         error!(tx_hash = %transfer.hash, error = %e, "Failed to insert ingress ERC20 transaction");
                                     } else {
                                         info!(tx_hash = %transfer.hash, "Persisted incoming ERC20 transfer to ingress_transactions");

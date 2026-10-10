@@ -70,7 +70,7 @@ pub async fn get_tracked_addresses_map_by_network(
 
     Ok(rows.into_iter().collect())
 }
-pub use models::{IngressTransaction, EgressTransaction};
+pub use models::{EgressTransaction, IngressTransaction};
 
 pub async fn insert_ingress_transaction<'a, E>(
     executor: E,
@@ -102,4 +102,3 @@ where
 
     Ok(())
 }
-

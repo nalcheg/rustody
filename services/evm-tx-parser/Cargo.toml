@@ -15,7 +15,7 @@ tracing-subscriber = { workspace = true }
 rustody-core = { path = "../../crates/rustody-core" }
 rustody-db = { path = "../../crates/rustody-db" }
 alloy = { workspace = true }
-dashmap = "6.1.0"
+dashmap = "6.2.1"
 sqlx = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }

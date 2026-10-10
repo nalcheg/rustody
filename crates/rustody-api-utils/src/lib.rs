@@ -1,5 +1,5 @@
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRef, FromRequestParts},
     http::request::Parts,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -42,6 +42,9 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Service Unavailable: {0}")]
+    ServiceUnavailable(String),
+
     #[error("Internal Server Error: {0}")]
     Internal(String),
 }
@@ -74,6 +77,7 @@ impl IntoResponse for AppError {
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::NotFound => (StatusCode::NOT_FOUND, "Not found".to_string()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
+            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             AppError::Internal(msg) => {
                 error!("Internal error: {}", msg);
                 (
@@ -93,13 +97,15 @@ impl IntoResponse for AppError {
 
 pub struct TenantAuth(pub Uuid);
 
-impl FromRequestParts<AppState> for TenantAuth {
+impl<S> FromRequestParts<S> for TenantAuth
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let app_state = AppState::from_ref(state);
         let api_key = parts
             .headers
             .get("X-API-Key")
@@ -116,7 +122,7 @@ impl FromRequestParts<AppState> for TenantAuth {
             "#,
             api_key_hash
         )
-        .fetch_optional(&state.pool)
+        .fetch_optional(&app_state.pool)
         .await
         .map_err(AppError::Database)?;
 

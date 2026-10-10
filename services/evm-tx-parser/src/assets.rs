@@ -18,7 +18,11 @@ pub struct AssetMetadata {
 
 pub type AssetMap = Arc<DashMap<String, AssetMetadata>>;
 
-pub async fn start_asset_listener(pool: Pool<Postgres>, chain_id: String, assets: AssetMap) -> anyhow::Result<()> {
+pub async fn start_asset_listener(
+    pool: Pool<Postgres>,
+    chain_id: String,
+    assets: AssetMap,
+) -> anyhow::Result<()> {
     let rows = sqlx::query(
         r#"
         SELECT id, chain_id, contract_address, symbol, decimals, (deleted_at IS NULL) as is_active
@@ -34,14 +38,17 @@ pub async fn start_asset_listener(pool: Pool<Postgres>, chain_id: String, assets
         let contract_address: Option<String> = row.get("contract_address");
         if let Some(addr) = contract_address {
             let address_lower = addr.to_lowercase();
-            assets.insert(address_lower.clone(), AssetMetadata {
-                id: row.get("id"),
-                chain_id: row.get("chain_id"),
-                contract_address: Some(address_lower),
-                symbol: row.get("symbol"),
-                decimals: row.get("decimals"),
-                is_active: row.get("is_active"),
-            });
+            assets.insert(
+                address_lower.clone(),
+                AssetMetadata {
+                    id: row.get("id"),
+                    chain_id: row.get("chain_id"),
+                    contract_address: Some(address_lower),
+                    symbol: row.get("symbol"),
+                    decimals: row.get("decimals"),
+                    is_active: row.get("is_active"),
+                },
+            );
         }
     }
 

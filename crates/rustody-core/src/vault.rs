@@ -70,8 +70,10 @@ impl VaultClient {
         key_uuid: Uuid,
         label: Option<&str>,
     ) -> Result<VaultKeyData, VaultError> {
-        let url = format!("{}/v1/{}/genkey/{}", self.base_url, network_id, key_uuid);
-        let mut body = serde_json::json!({});
+        let url = format!("{}/v1/{}/genkey", self.base_url, network_id);
+        let mut body = serde_json::json!({
+            "uuid": key_uuid.to_string(),
+        });
         if let Some(l) = label {
             body["label"] = serde_json::json!(l);
         }
@@ -154,6 +156,110 @@ impl VaultClient {
             }
         }
     }
+
+    pub async fn sign_evm_transaction(
+        &self,
+        network_id: &str,
+        key_uuid: Uuid,
+        derivation_path: &str,
+        unsigned_tx: &str,
+    ) -> Result<EvmSignedTxData, VaultError> {
+        let url = format!("{}/v1/{}/sign/{}", self.base_url, network_id, key_uuid);
+        let body = serde_json::json!({
+            "derivation_path": derivation_path,
+            "unsigned_tx": unsigned_tx,
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("X-Vault-Token", &self.token)
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+
+        if status.is_success() {
+            let data: VaultResponse<EvmSignedTxData> =
+                serde_json::from_str(&text).map_err(|e| VaultError::Api {
+                    status,
+                    message: format!("Failed to parse response: {}", e),
+                })?;
+            Ok(data.data)
+        } else {
+            let error_msg = serde_json::from_str::<VaultErrorResponse>(&text)
+                .map(|e| e.errors.join(", "))
+                .unwrap_or_else(|_| text);
+
+            if status == StatusCode::BAD_REQUEST && error_msg.contains("key not found") {
+                Err(VaultError::KeyNotFound)
+            } else {
+                Err(VaultError::Api {
+                    status,
+                    message: error_msg,
+                })
+            }
+        }
+    }
+
+    pub async fn sign_tron_transaction(
+        &self,
+        network_id: &str,
+        key_uuid: Uuid,
+        derivation_path: &str,
+        txid: &str,
+    ) -> Result<TronSignedTxData, VaultError> {
+        let url = format!("{}/v1/{}/sign/{}", self.base_url, network_id, key_uuid);
+        let body = serde_json::json!({
+            "derivation_path": derivation_path,
+            "txid": txid,
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("X-Vault-Token", &self.token)
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+
+        if status.is_success() {
+            let data: VaultResponse<TronSignedTxData> =
+                serde_json::from_str(&text).map_err(|e| VaultError::Api {
+                    status,
+                    message: format!("Failed to parse response: {}", e),
+                })?;
+            Ok(data.data)
+        } else {
+            let error_msg = serde_json::from_str::<VaultErrorResponse>(&text)
+                .map(|e| e.errors.join(", "))
+                .unwrap_or_else(|_| text);
+
+            if status == StatusCode::BAD_REQUEST && error_msg.contains("key not found") {
+                Err(VaultError::KeyNotFound)
+            } else {
+                Err(VaultError::Api {
+                    status,
+                    message: error_msg,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EvmSignedTxData {
+    pub signed_tx: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TronSignedTxData {
+    pub signature: String,
 }
 
 pub fn coin_type_for_network(network_id: &str) -> Option<u32> {

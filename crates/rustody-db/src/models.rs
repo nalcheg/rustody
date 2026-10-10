@@ -42,7 +42,7 @@ pub struct Address {
     pub tenant_id: Uuid,
     pub network_id: String,
     pub address_hash: String,
-    pub derivation_path_reference: String,
+    pub derivation_path: String,
     pub created_at: NaiveDateTime,
 }
 
@@ -66,7 +66,7 @@ pub struct EgressTransaction {
     pub id: Uuid,
     pub chain_id: String,
     pub address_id: Uuid,
-    pub tx_hash: String,
+    pub tx_hash: Option<String>,
     pub amount: BigDecimal,
     pub asset_id: String,
     pub block_number: Option<i64>,

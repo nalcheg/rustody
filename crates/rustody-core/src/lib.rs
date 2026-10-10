@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod vault;
-pub use vault::{coin_type_for_network, derivation_path_for_network, VaultClient, VaultError};
+pub use vault::{
+    coin_type_for_network, derivation_path_for_network, EvmSignedTxData, TronSignedTxData,
+    VaultClient, VaultError,
+};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -37,4 +40,17 @@ pub struct EvmTokenTransfer {
 pub struct EvmBlockPayload {
     pub block_number: u64,
     pub block_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvmTxRequestPayload {
+    pub id: uuid::Uuid,
+    pub chain_id: String,
+    pub network_id: String,
+    pub asset_contract_address: Option<String>,
+    pub from_address: String,
+    pub to_address: String,
+    pub amount: String,
+    pub derivation_path: String,
+    pub tenant_id: uuid::Uuid,
 }

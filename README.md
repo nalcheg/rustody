@@ -25,7 +25,8 @@ Rustody is a high-performance, modular cryptocurrency custody and deposit monito
   - [1. Create Tenant (Manager API)](#1-create-tenant-manager-api)
   - [2. Initialize Network Key in Vault (Manager API)](#2-initialize-network-key-in-vault-manager-api)
   - [3. Generate Deposit Address (Tenant API)](#3-generate-deposit-address-tenant-api)
-  - [4. Blockchain Ingestion & Address Tracking](#4-blockchain-ingestion--address-tracking)
+  - [5. Create Egress Transaction (Tenant API)](#5-create-egress-transaction-tenant-api)
+  - [6. Blockchain Ingestion & Address Tracking](#6-blockchain-ingestion--address-tracking)
   - [Interactive API Documentation (Swagger UI)](#interactive-api-documentation-swagger-ui)
 - [Database Schema & Fixtures](#database-schema--fixtures)
   - [Full PostgreSQL Schema](#full-postgresql-schema)
@@ -52,31 +53,39 @@ Rustody is a high-performance, modular cryptocurrency custody and deposit monito
 ### Topology Overview
 
 ```
-                      +-----------------------------------+
-                      |      HashiCorp Vault Engine       |
-                      |   (Custom Secrets Plugin: BIP-44) |
-                      +-----------------+-----------------+
-                                        ^
-                        Derive Address  |  Create Key
-                                        |
-+-------------------+         +---------+---------+         +-------------------+
-|    Tenant API     |         |    Manager API    |         | EVM Node / RPC    |
-|    (Port 8000)    |         |    (Port 8001)    |         | (WebSocket WSS)   |
-+---------+---------+         +---------+---------+         +---------+---------+
-          |                             |                             |
-          | Store Derived               | Insert Tenant               | Block Stream
-          | Addresses                   | & Credentials               v
-          v                             v                   +-------------------+
-+-------------------------------------------------+         |evm-block-listener |
-|                   PostgreSQL                    |         +---------+---------+
-| (tenants, addresses, transactions, balances)    |                   |
-+-------------------------------------------------+                   | Publish
-          ^                                                           | evm.blocks.*
-          | Polling / Cache Tracked Addrs                             v
-          |                                                 +-------------------+
-+---------+---------+        Pull Stream Messages           |   NATS JetStream  |
-|  evm-tx-parser    |<--------------------------------------|    (EVM_BLOCKS)   |
-+-------------------+                                       +-------------------+
+                                     +-----------------------------------+
+                                     |      HashiCorp Vault Engine       |
+                                     |   (Custom Secrets Plugin: BIP-44) |
+                                     +---+---------------+-----------+---+
+                                         ^               ^           ^
+                        Derive Address   |    Create Key |           | Sign Tx
+                         +---------------+               |           |
+                         |                               |           |
++-------------------+    |     +-------------------+     |           |     +-------------------+
+|    Tenant API     |----+     |    Manager API    |-----+           |     |  EVM Node / RPC   |
+|    (Port 8000)    |          |    (Port 8001)    |                 |     |   (WSS / HTTP)    |
++----+---------+----+          +---------+---------+                 |     +----+---------+----+
+     |         |                         |                           |          |         ^
+     |         | Publish                 | Insert Tenant             |          | Block   | Broadcast
+     |         | evm.tx.request.*        | & Credentials             |          | Stream  | Signed Tx
+     |         v                         v                           |          v         |
+     |   +-------------------------------------------------+         |     +----+---------+----+
+     |   |                   PostgreSQL                    |         |     |evm-block-listener |
+     |   | (tenants, addresses, transactions, balances)    |         |     +----+---------+----+
+     |   +-------------------------------------------------+         |          |
+     |             ^                           ^                     |          | Publish
+     | Store Tx    | Polling Tracked Addrs     | Update Tx Status    |          | evm.blocks.*
+     | & Addrs     |                           |                     |          v
+     |             |                           |                     |     +----+--------------+
+     |   +---------+---------+                 +---------------------+-----|    evm-caster     |
+     |   |   evm-tx-parser   |                                             +----+--------------+
+     |   +---------+---------+                                                  ^
+     |             ^                                                            | Pull Request
+     |             | Pull Stream Messages                                       | evm.tx.request.*
+     |             | (EVM_BLOCKS)                                               | (EVM_TX_REQUEST_*)
+     |   +---------+------------------------------------------------------------+----+
+     +-->|                               NATS JetStream                              |
+         +---------------------------------------------------------------------------+
 ```
 
 ### Workspace Structure
@@ -95,8 +104,8 @@ rustody/
     ├── tenant-api/         # Client REST API (address generation & management)
     ├── evm-block-listener/ # WebSocket listener streaming block hashes into NATS
     ├── evm-tx-parser/      # NATS consumer fetching full blocks & scanning transactions and ERC20 transfers
-    ├── tx-scanner/         # Transaction confirmation scanner (in progress)
-    └── vault-signer/       # Vault transaction signer worker (in progress)
+    ├── evm-caster/         # NATS consumer assembling, signing with Vault, and broadcasting EVM transactions
+    └── tx-scanner/         # Transaction confirmation scanner (in progress)
 ```
 
 ### Component Status Matrix
@@ -108,11 +117,11 @@ rustody/
 | `crates/rustody-db` | Crate | **Active** | Postgres migrations, seed fixtures, connection pools, and queries. |
 | `crates/rustody-chains` | Crate | **Active** | Blockchain provider abstractions and network adapters. |
 | `manager-api` | Service | **Active** | Tenant creation, API key generation, Vault key initialization. |
-| `tenant-api` | Service | **Active** | Tenant-authenticated address generation and retrieval. |
+| `tenant-api` | Service | **Active** | Tenant-authenticated address generation, management, and egress tx creation. |
 | `evm-block-listener` | Service | **Active** | Subscribes to EVM block headers via WSS, publishes block hash/number to NATS. |
 | `evm-tx-parser` | Service | **Active** | Pulls block notifications from NATS, fetches transactions & logs, filters against tracked addresses. |
+| `evm-caster` | Service | **Active** | Consumes egress requests, resolves nonces/fees, signs EIP-1559 txs via Vault, broadcasts via RPC. |
 | `tx-scanner` | Service | *Scaffold* | Background transaction confirmation and status tracker. |
-| `vault-signer` | Service | *Scaffold* | Outbound transaction assembly and Vault signing coordinator. |
 
 ---
 
@@ -130,9 +139,10 @@ Rustody delegates infrastructure state and real-time messaging to specialized ex
 - **Configured via:** `VAULT_ADDR`, `VAULT_TOKEN` (or `ROOT_TOKEN`)
 
 ### NATS JetStream
-- **Role:** High-throughput, persistent event streaming backbone. Decouples raw blockchain ingestion (`evm-block-listener`) from downstream parsing, filtering, and balance mutations (`evm-tx-parser`).
-- **Stream:** `EVM_BLOCKS` (subject: `evm.blocks.*`)
-- **Consumer:** Durable pull consumer `evm_tx_parser_worker`
+- **Role:** High-throughput, persistent event streaming backbone. Decouples raw blockchain ingestion (`evm-block-listener`) from downstream parsing, filtering, and balance mutations (`evm-tx-parser`), and buffers egress transaction requests from `tenant-api` to `evm-caster`.
+- **Streams:**
+  - `EVM_BLOCKS` (subject: `evm.blocks.*`): Consumed by durable pull consumer `evm_tx_parser_worker`.
+  - `EVM_TX_REQUEST_<CHAIN_ID>` (subject: `evm.tx.request.<chain_id>`): Consumed by durable pull consumer `evm_caster_<CHAIN_ID>`.
 - **Configured via:** `NATS_URL`
 
 ### Blockchain RPC / WebSocket
@@ -213,6 +223,9 @@ cargo run --bin evm-block-listener <chain_id>
 
 # 4. Run the EVM Transaction Parser (filters NATS stream against DB for a specific chain)
 cargo run --bin evm-tx-parser <chain_id>
+
+# 5. Run the EVM Caster (signs and broadcasts egress transactions for a specific chain)
+cargo run --bin evm-caster <chain_id>
 ```
 
 ---
@@ -293,7 +306,35 @@ The resulting address is stored in the `addresses` table and immediately tracked
 
 ---
 
-### 4. Blockchain Ingestion & Address Tracking
+### 5. Create Egress Transaction (Tenant API)
+
+This endpoint creates an egress transaction request, validates it against supported assets and registered tenant addresses, stores the request in PostgreSQL with `QUEUED` status, and queues it via NATS JetStream (`evm.tx.request.<chain_id>`) for `evm-caster` to sign and broadcast.
+
+```bash
+curl -s -X POST http://localhost:8000/createtx \
+  -H "X-API-Key: rt_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "e2f1a3b4-56c7-8901-abcd-ef0123456789",
+    "chain_id": "eth",
+    "asset_id": "eth",
+    "amount": "0.5",
+    "from_address": "0x71C6793F1CE44e392E7356260aEB107Fef325397",
+    "to_address": "0x1234567890123456789012345678901234567890"
+  }'
+```
+
+**Response:**
+```json
+{
+  "id": "e2f1a3b4-56c7-8901-abcd-ef0123456789",
+  "status": "QUEUED"
+}
+```
+
+---
+
+### 6. Blockchain Ingestion & Address Tracking
 
 1. **`evm-block-listener`** detects new block headers via WebSocket without transactions and publishes lightweight `EvmBlockPayload` (block number and hash) messages to NATS under `evm.blocks.ethereum`.
 2. **`evm-tx-parser`** pulls block notifications from the stream, fetches the full block transactions and ERC-20 transfer logs from the EVM node, and checks them against an in-memory TTL cache of tracked addresses.
@@ -320,7 +361,7 @@ Per the architecture rules, schema migrations reside strictly in `crates/rustody
 Location: `crates/rustody-db/migrations/`
 
 ```sql
-CREATE TYPE transaction_status AS ENUM ('PENDING', 'CONFIRMED', 'FAILED', 'DROPPED', 'REPLACED');
+CREATE TYPE transaction_status AS ENUM ('PENDING', 'CONFIRMED', 'FAILED', 'DROPPED', 'REPLACED', 'QUEUED');
 
 CREATE TABLE tenants (
     id UUID PRIMARY KEY,
@@ -380,7 +421,7 @@ CREATE TABLE addresses (
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     network_id VARCHAR(32) NOT NULL REFERENCES networks(id),
     address_hash VARCHAR(255) NOT NULL,
-    derivation_path_reference VARCHAR(255) NOT NULL,
+    derivation_path VARCHAR(255) NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     UNIQUE(tenant_id, address_hash, network_id)
 );
@@ -408,18 +449,20 @@ CREATE TABLE egress_transactions (
     id UUID PRIMARY KEY,
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
     address_id UUID NOT NULL REFERENCES addresses(id),
-    tx_hash VARCHAR(255) NOT NULL,
+    tx_hash VARCHAR(255),
     amount NUMERIC(78, 0) NOT NULL,
     asset_id VARCHAR(64) NOT NULL,
     block_number BIGINT,
     status transaction_status NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-    FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id),
-    UNIQUE (chain_id, tx_hash, address_id, asset_id)
+    FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id)
 );
 CREATE INDEX idx_egress_transactions_address_id ON egress_transactions(address_id);
 CREATE INDEX idx_egress_transactions_tx_hash ON egress_transactions(tx_hash);
 CREATE INDEX idx_egress_transactions_chain_asset ON egress_transactions(chain_id, asset_id);
+CREATE UNIQUE INDEX idx_egress_transactions_unique_tx 
+    ON egress_transactions (chain_id, tx_hash, address_id, asset_id) 
+    WHERE tx_hash IS NOT NULL;
 
 CREATE TABLE balances (
     id UUID PRIMARY KEY,

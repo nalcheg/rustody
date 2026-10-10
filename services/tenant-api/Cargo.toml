@@ -13,3 +13,10 @@ sqlx.workspace = true
 rustody-core = { version = "0.1.0", path = "../../crates/rustody-core" }
 rustody-api-utils = { version = "0.1.0", path = "../../crates/rustody-api-utils" }
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
+async-nats = { workspace = true }
+alloy = { workspace = true }
+bigdecimal = { workspace = true }
+dashmap = "6.2.1"
+serde_json = { workspace = true }
+tracing = { workspace = true }
+dotenvy = { workspace = true }
