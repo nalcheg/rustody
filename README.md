@@ -105,6 +105,8 @@ rustody/
     ├── evm-block-listener/ # WebSocket listener streaming block hashes into NATS
     ├── evm-tx-parser/      # NATS consumer fetching full blocks & scanning transactions and ERC20 transfers
     ├── evm-caster/         # NATS consumer assembling, signing with Vault, and broadcasting EVM transactions
+    ├── hash-scout/         # Lightweight ZeroMQ subscriber streaming UTXO block hashes into NATS
+    ├── utxo-sifter/        # NATS consumer fetching UTXO blocks (BTC/Doge), caching addresses, parsing deposits
     └── tx-scanner/         # Transaction confirmation scanner (in progress)
 ```
 
@@ -121,6 +123,8 @@ rustody/
 | `evm-block-listener` | Service | **Active** | Subscribes to EVM block headers via WSS, publishes block hash/number to NATS. |
 | `evm-tx-parser` | Service | **Active** | Pulls block notifications from NATS, fetches transactions & logs, filters against tracked addresses. |
 | `evm-caster` | Service | **Active** | Consumes egress requests, resolves nonces/fees, signs EIP-1559 txs via Vault, broadcasts via RPC. |
+| `hash-scout` | Service | **Active** | Subscribes to UTXO block hashes via ZeroMQ, publishes block hashes to NATS. |
+| `utxo-sifter` | Service | **Active** | Consumes UTXO block notifications, queries BTC/Doge RPCs, scans tracked addresses, inserts pending ingress txs. |
 | `tx-scanner` | Service | *Scaffold* | Background transaction confirmation and status tracker. |
 
 ---
@@ -139,15 +143,18 @@ Rustody delegates infrastructure state and real-time messaging to specialized ex
 - **Configured via:** `VAULT_ADDR`, `VAULT_TOKEN` (or `ROOT_TOKEN`)
 
 ### NATS JetStream
-- **Role:** High-throughput, persistent event streaming backbone. Decouples raw blockchain ingestion (`evm-block-listener`) from downstream parsing, filtering, and balance mutations (`evm-tx-parser`), and buffers egress transaction requests from `tenant-api` to `evm-caster`.
+- **Role:** High-throughput, persistent event streaming backbone. Decouples raw blockchain ingestion (`evm-block-listener`, `hash-scout`) from downstream parsing, filtering, and balance mutations (`evm-tx-parser`, `utxo-sifter`), and buffers egress transaction requests from `tenant-api` to `evm-caster`.
 - **Streams:**
   - `EVM_BLOCKS` (subject: `evm.blocks.*`): Consumed by durable pull consumer `evm_tx_parser_worker`.
   - `EVM_TX_REQUEST_<CHAIN_ID>` (subject: `evm.tx.request.<chain_id>`): Consumed by durable pull consumer `evm_caster_<CHAIN_ID>`.
+  - `UTXO_BLOCKS_<CHAIN_ID>` (subject: `utxo.blocks.<chain_id>`): Published by `hash-scout` and consumed by durable pull consumer `utxo_sifter_worker_<CHAIN_ID>`.
 - **Configured via:** `NATS_URL`
 
-### Blockchain RPC / WebSocket
-- **Role:** Full EVM JSON-RPC node connections supporting WebSocket pub/sub for real-time `newHeads` block streaming (`evm-block-listener`) and RPC for transaction/log fetching (`evm-tx-parser`).
-- **Configured via:** `EVM_WS_SUBSCRIBER` and `EVM_RPC`
+### Blockchain Node Connections (RPC / WebSocket / ZMQ)
+- **Role:** Full node connections for EVM and UTXO networks.
+- **Configured via:**
+  - EVM: `EVM_WS_SUBSCRIBER` (or `<CHAIN_ID_UPPER>_WS`) and `EVM_RPC` (or `<CHAIN_ID_UPPER>_RPC`)
+  - UTXO: `<CHAIN_ID_UPPER>_ZMQ_URL` (e.g. `BTC_ZMQ_URL`, `DOGE_ZMQ_URL`) and `<CHAIN_ID_UPPER>_RPC_URL` (e.g. `BTC_RPC_URL`, `DOGE_RPC_URL`)
 
 ---
 
@@ -428,6 +435,29 @@ CREATE TABLE addresses (
 CREATE INDEX idx_addresses_tenant_id ON addresses(tenant_id);
 CREATE INDEX idx_addresses_hash ON addresses(address_hash);
 
+CREATE OR REPLACE FUNCTION notify_address_change()
+RETURNS trigger AS $$
+DECLARE
+    payload JSON;
+BEGIN
+    payload := json_build_object(
+        'id', NEW.id,
+        'tenant_id', NEW.tenant_id,
+        'network_id', NEW.network_id,
+        'address_hash', NEW.address_hash,
+        'derivation_path', NEW.derivation_path
+    );
+
+    PERFORM pg_notify('addresses_channel', payload::text);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER address_change_trigger
+AFTER INSERT ON addresses
+FOR EACH ROW
+EXECUTE FUNCTION notify_address_change();
+
 CREATE TABLE ingress_transactions (
     id UUID PRIMARY KEY,
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
@@ -484,6 +514,7 @@ Location: `crates/rustody-db/fixtures/01_initial_data.sql`
 ```sql
 INSERT INTO networks (id, name)
 VALUES ('btc', 'Bitcoin'),
+       ('doge', 'Dogecoin'),
        ('evm', 'EVM'),
        ('tron', 'TRON')
 ON CONFLICT (id) DO UPDATE
@@ -493,10 +524,13 @@ INSERT INTO chains (id, network_id, name)
 VALUES ('btc', 'btc', 'Bitcoin'),
        ('btc-testnet3', 'btc', 'Bitcoin Testnet3'),
        ('btc-testnet4', 'btc', 'Bitcoin Testnet4'),
+       ('doge', 'doge', 'Dogecoin'),
+       ('doge-testnet', 'doge', 'Dogecoin Testnet'),
        ('eth', 'evm', 'Ethereum'),
        ('eth-sepolia', 'evm', 'Ethereum Sepolia'),
        ('polygon', 'evm', 'Polygon'),
        ('polygon-amoy', 'evm', 'Polygon Amoy'),
+       ('tron', 'tron', 'TRON'),
        ('tron-nile', 'tron', 'TRON Nile')
 ON CONFLICT (id) DO UPDATE
 SET network_id = EXCLUDED.network_id,
@@ -510,8 +544,11 @@ VALUES ('eth', 'eth', NULL, 'ETH', 18),
        ('btc', 'btc', NULL, 'BTC', 8),
        ('btc', 'btc-testnet3', NULL, 'BTC', 8),
        ('btc', 'btc-testnet4', NULL, 'BTC', 8),
+       ('doge', 'doge', NULL, 'DOGE', 8),
+       ('doge', 'doge-testnet', NULL, 'DOGE', 8),
        ('trx', 'tron', NULL, 'TRX', 6),
-       ('trx', 'tron-nile', NULL, 'TRX', 6)
+       ('trx', 'tron-nile', NULL, 'TRX', 6),
+       ('mtk000', 'eth-sepolia', '0x65F1C26Ee920606D3A1Fd492A0628A22b99226EB', 'MTK000', 18)
 ON CONFLICT (id, chain_id) DO UPDATE
 SET contract_address = EXCLUDED.contract_address,
     symbol = EXCLUDED.symbol,

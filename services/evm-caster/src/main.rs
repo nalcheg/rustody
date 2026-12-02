@@ -1,10 +1,10 @@
-use alloy_consensus::transaction::RlpEcdsaEncodableTx;
 use alloy::consensus::TxEip1559;
 use alloy::primitives::{Address, Bytes, TxKind, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::{BlockNumberOrTag, TransactionRequest};
 use alloy::sol;
 use alloy::sol_types::SolCall;
+use alloy_consensus::transaction::RlpEcdsaEncodableTx;
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, consumer::pull::Config as ConsumerConfig, message::AckKind};
 use dotenvy::dotenv;

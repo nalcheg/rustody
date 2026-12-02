@@ -25,3 +25,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 rust_decimal = { version = "1.43", features = ["db-postgres"] }
 bigdecimal = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+zeromq = "0.6"
+hex = "0.4"
+dashmap = "6.2"
+url = "2.5"

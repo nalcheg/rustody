@@ -70,6 +70,19 @@ pub async fn get_tracked_addresses_map_by_network(
 
     Ok(rows.into_iter().collect())
 }
+
+pub async fn get_tracked_addresses_map_exact_by_network(
+    pool: &PgPool,
+    network_id: &str,
+) -> Result<std::collections::HashMap<String, uuid::Uuid>, DbError> {
+    let rows: Vec<(String, uuid::Uuid)> =
+        sqlx::query_as("SELECT address_hash, id FROM addresses WHERE network_id = $1")
+            .bind(network_id)
+            .fetch_all(pool)
+            .await?;
+
+    Ok(rows.into_iter().collect())
+}
 pub use models::{EgressTransaction, IngressTransaction};
 
 pub async fn insert_ingress_transaction<'a, E>(
