@@ -126,9 +126,17 @@ async fn load_tracked_addresses(
     Ok(())
 }
 
+pub fn is_bech32_address(addr: &str) -> bool {
+    const BECH32_PREFIXES: &[&str] = &["bc1", "tb1", "bcrt1", "ltc1", "tltc1", "rltc1"];
+    let lower = addr.to_ascii_lowercase();
+    BECH32_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 fn insert_address_into_cache(cache: &AddressCache, address: &str, id: Uuid) {
     cache.insert(address.to_string(), id);
-    if address.starts_with("bc1") || address.starts_with("tb1") {
+    if is_bech32_address(address) {
         cache.insert(address.to_lowercase(), id);
     }
 }

@@ -505,6 +505,28 @@ CREATE TABLE balances (
     UNIQUE(address_id, chain_id, asset_id)
 );
 CREATE INDEX idx_balances_address_id ON balances(address_id);
+
+CREATE TYPE utxo_status AS ENUM ('PENDING', 'AVAILABLE', 'LOCKED', 'SPENT', 'DROPPED');
+
+CREATE TABLE utxos (
+    id UUID PRIMARY KEY,
+    chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
+    address_id UUID NOT NULL REFERENCES addresses(id),
+    tx_hash VARCHAR(255) NOT NULL,
+    vout INTEGER NOT NULL CHECK (vout >= 0),
+    amount NUMERIC(78, 0) NOT NULL,
+    script_pubkey TEXT NOT NULL,
+    block_number BIGINT,
+    status utxo_status NOT NULL DEFAULT 'PENDING',
+    locked_by_tx_id UUID REFERENCES egress_transactions(id),
+    spent_tx_hash VARCHAR(255),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    UNIQUE (chain_id, tx_hash, vout)
+);
+CREATE INDEX idx_utxos_address_chain_status ON utxos (address_id, chain_id, status);
+CREATE INDEX idx_utxos_chain_status ON utxos (chain_id, status);
+CREATE INDEX idx_utxos_locked_by_tx_id ON utxos (locked_by_tx_id) WHERE locked_by_tx_id IS NOT NULL;
 ```
 
 ### Default Network & Asset Fixtures
@@ -513,19 +535,31 @@ Location: `crates/rustody-db/fixtures/01_initial_data.sql`
 
 ```sql
 INSERT INTO networks (id, name)
-VALUES ('btc', 'Bitcoin'),
+VALUES ('evm', 'EVM'),
+       ('tron', 'TRON'),
+       ('btc', 'Bitcoin'),
+       ('btc-testnet', 'Bitcoin Testnet'),
+       ('btc-regtest', 'Bitcoin Regtest'),
+       ('ltc', 'Litecoin'),
+       ('ltc-testnet', 'Litecoin Testnet'),
+       ('ltc-regtest', 'Litecoin Regtest'),
        ('doge', 'Dogecoin'),
-       ('evm', 'EVM'),
-       ('tron', 'TRON')
+       ('doge-testnet', 'Dogecoin Testnet'),
+       ('doge-regtest', 'Dogecoin Regtest')
 ON CONFLICT (id) DO UPDATE
 SET name = EXCLUDED.name;
 
 INSERT INTO chains (id, network_id, name)
 VALUES ('btc', 'btc', 'Bitcoin'),
-       ('btc-testnet3', 'btc', 'Bitcoin Testnet3'),
-       ('btc-testnet4', 'btc', 'Bitcoin Testnet4'),
+       ('btc-testnet3', 'btc-testnet', 'Bitcoin Testnet3'),
+       ('btc-testnet4', 'btc-testnet', 'Bitcoin Testnet4'),
+       ('btc-regtest', 'btc-regtest', 'Bitcoin Regtest'),
+       ('ltc', 'ltc', 'Litecoin'),
+       ('ltc-testnet', 'ltc-testnet', 'Litecoin Testnet'),
+       ('ltc-regtest', 'ltc-regtest', 'Litecoin Regtest'),
        ('doge', 'doge', 'Dogecoin'),
-       ('doge-testnet', 'doge', 'Dogecoin Testnet'),
+       ('doge-testnet', 'doge-testnet', 'Dogecoin Testnet'),
+       ('doge-regtest', 'doge-regtest', 'Dogecoin Regtest'),
        ('eth', 'evm', 'Ethereum'),
        ('eth-sepolia', 'evm', 'Ethereum Sepolia'),
        ('polygon', 'evm', 'Polygon'),
@@ -544,8 +578,13 @@ VALUES ('eth', 'eth', NULL, 'ETH', 18),
        ('btc', 'btc', NULL, 'BTC', 8),
        ('btc', 'btc-testnet3', NULL, 'BTC', 8),
        ('btc', 'btc-testnet4', NULL, 'BTC', 8),
+       ('btc', 'btc-regtest', NULL, 'BTC', 8),
+       ('ltc', 'ltc', NULL, 'LTC', 8),
+       ('ltc', 'ltc-testnet', NULL, 'LTC', 8),
+       ('ltc', 'ltc-regtest', NULL, 'LTC', 8),
        ('doge', 'doge', NULL, 'DOGE', 8),
        ('doge', 'doge-testnet', NULL, 'DOGE', 8),
+       ('doge', 'doge-regtest', NULL, 'DOGE', 8),
        ('trx', 'tron', NULL, 'TRX', 6),
        ('trx', 'tron-nile', NULL, 'TRX', 6),
        ('mtk000', 'eth-sepolia', '0x65F1C26Ee920606D3A1Fd492A0628A22b99226EB', 'MTK000', 18)

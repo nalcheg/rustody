@@ -83,3 +83,20 @@ pub struct Balance {
     pub balance: Decimal,
     pub updated_at: NaiveDateTime,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Utxo {
+    pub id: Uuid,
+    pub chain_id: String,
+    pub address_id: Uuid,
+    pub tx_hash: String,
+    pub vout: i32,
+    pub amount: BigDecimal,
+    pub script_pubkey: String,
+    pub block_number: Option<i64>,
+    pub status: String,
+    pub locked_by_tx_id: Option<Uuid>,
+    pub spent_tx_hash: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}

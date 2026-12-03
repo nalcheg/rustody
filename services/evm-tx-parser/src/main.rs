@@ -269,7 +269,7 @@ async fn main() -> Result<()> {
                                             amount,
                                             asset_id: native_asset_id.clone(),
                                             block_number: Some(block_number as i64),
-                                            status: "CONFIRMED".to_string(),
+                                            status: "PENDING".to_string(),
                                             created_at: chrono::Utc::now().naive_utc(),
                                         };
 
@@ -335,7 +335,7 @@ async fn main() -> Result<()> {
                                         amount,
                                         asset_id: asset_meta.id.clone(),
                                         block_number: Some(block_number as i64),
-                                        status: "CONFIRMED".to_string(),
+                                        status: "PENDING".to_string(),
                                         created_at: chrono::Utc::now().naive_utc(),
                                     };
 

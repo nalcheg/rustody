@@ -8,11 +8,19 @@ use std::time::Duration;
 use tracing::warn;
 use url::Url;
 
-pub const DOGECOIN_CHAIN_IDS: &[&str] = &["doge", "doge-testnet", "dogecoin", "dogecoin-testnet"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UtxoBlockFetchMode {
+    InlineVerbosity2,
+    TxidsWithGetRawTransaction,
+}
 
-pub fn is_dogecoin(chain_id: &str) -> bool {
-    let lower = chain_id.to_ascii_lowercase();
-    DOGECOIN_CHAIN_IDS.iter().any(|&c| c == lower) || lower.starts_with("doge")
+impl UtxoBlockFetchMode {
+    fn for_chain(chain_id: &str) -> Self {
+        match chain_id {
+            "doge" | "doge-testnet" | "doge-regtest" => Self::TxidsWithGetRawTransaction,
+            _ => Self::InlineVerbosity2,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -31,9 +39,30 @@ pub struct ParsedTx {
 #[derive(Debug, Clone)]
 pub struct ParsedVout {
     pub value: Decimal,
-    #[allow(dead_code)]
     pub n: u32,
+    pub script_pubkey: String,
     pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GetTxOutResponse {
+    pub confirmations: u64,
+    #[serde(default)]
+    pub coinbase: bool,
+    pub bestblock: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum RawTxLookup {
+    Confirmed { confirmations: u64 },
+    InMempool,
+    NotFound,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTxConfirmations {
+    #[serde(default)]
+    confirmations: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,9 +108,23 @@ struct RawVout {
 #[derive(Debug, Deserialize)]
 struct RawScriptPubKey {
     #[serde(default)]
+    hex: String,
+    #[serde(default)]
     address: Option<String>,
     #[serde(default)]
     addresses: Option<Vec<String>>,
+}
+
+impl From<RawVout> for ParsedVout {
+    fn from(v: RawVout) -> Self {
+        let addresses = v.script_pub_key.extract_addresses();
+        Self {
+            value: v.value,
+            n: v.n,
+            script_pubkey: v.script_pub_key.hex,
+            addresses,
+        }
+    }
 }
 
 impl RawScriptPubKey {
@@ -109,7 +152,7 @@ pub struct UtxoRpcClient {
     credentials: Option<(String, String)>,
     #[allow(dead_code)]
     chain_id: String,
-    is_doge: bool,
+    block_fetch_mode: UtxoBlockFetchMode,
 }
 
 impl UtxoRpcClient {
@@ -141,18 +184,21 @@ impl UtxoRpcClient {
 
         let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
 
-        let is_doge = is_dogecoin(chain_id);
+        let block_fetch_mode = UtxoBlockFetchMode::for_chain(chain_id);
 
         Ok(Self {
             client,
             endpoint,
             credentials,
             chain_id: chain_id.to_string(),
-            is_doge,
+            block_fetch_mode,
         })
     }
 
-    async fn send_request<T: for<'de> Deserialize<'de>>(&self, body: Value) -> Result<T> {
+    async fn send_request_raw<T: for<'de> Deserialize<'de>>(
+        &self,
+        body: Value,
+    ) -> Result<JsonRpcResponse<T>> {
         let mut req = self.client.post(self.endpoint.clone()).json(&body);
 
         if let Some((ref user, ref pass)) = self.credentials {
@@ -166,10 +212,13 @@ impl UtxoRpcClient {
             return Err(anyhow!("RPC server returned HTTP {status}: {error_text}"));
         }
 
-        let rpc_res: JsonRpcResponse<T> = resp
-            .json()
+        resp.json()
             .await
-            .context("Failed to decode JSON-RPC response")?;
+            .context("Failed to decode JSON-RPC response")
+    }
+
+    async fn send_request<T: for<'de> Deserialize<'de>>(&self, body: Value) -> Result<T> {
+        let rpc_res: JsonRpcResponse<T> = self.send_request_raw(body).await?;
 
         if let Some(err) = rpc_res.error {
             return Err(anyhow!("RPC error ({}): {}", err.code, err.message));
@@ -180,15 +229,77 @@ impl UtxoRpcClient {
             .ok_or_else(|| anyhow!("Empty result in RPC response"))
     }
 
-    pub async fn fetch_block(&self, block_hash: &str) -> Result<ParsedBlock> {
-        if self.is_doge {
-            self.fetch_dogecoin_block(block_hash).await
-        } else {
-            self.fetch_bitcoin_block(block_hash).await
+    pub async fn get_block_count(&self) -> Result<u64> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": "rustody-tip",
+            "method": "getblockcount",
+            "params": []
+        });
+
+        self.send_request(body).await
+    }
+
+    pub async fn get_tx_out(
+        &self,
+        txid: &str,
+        vout: u32,
+        include_mempool: bool,
+    ) -> Result<Option<GetTxOutResponse>> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": "rustody-txout",
+            "method": "gettxout",
+            "params": [txid, vout, include_mempool]
+        });
+
+        let rpc_res: JsonRpcResponse<GetTxOutResponse> = self.send_request_raw(body).await?;
+
+        if let Some(err) = rpc_res.error {
+            return Err(anyhow!("RPC error ({}): {}", err.code, err.message));
+        }
+
+        Ok(rpc_res.result)
+    }
+
+    pub async fn lookup_raw_transaction(&self, txid: &str) -> Result<RawTxLookup> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": "rustody-rawtx",
+            "method": "getrawtransaction",
+            "params": [txid, true]
+        });
+
+        let rpc_res: JsonRpcResponse<RawTxConfirmations> = self.send_request_raw(body).await?;
+
+        if let Some(err) = rpc_res.error {
+            if err.code == -5 {
+                return Ok(RawTxLookup::NotFound);
+            }
+            return Err(anyhow!("RPC error ({}): {}", err.code, err.message));
+        }
+
+        match rpc_res.result {
+            Some(tx) => match tx.confirmations {
+                Some(confirmations) if confirmations > 0 => {
+                    Ok(RawTxLookup::Confirmed { confirmations })
+                }
+                _ => Ok(RawTxLookup::InMempool),
+            },
+            None => Ok(RawTxLookup::NotFound),
         }
     }
 
-    async fn fetch_bitcoin_block(&self, block_hash: &str) -> Result<ParsedBlock> {
+    pub async fn fetch_block(&self, block_hash: &str) -> Result<ParsedBlock> {
+        match self.block_fetch_mode {
+            UtxoBlockFetchMode::InlineVerbosity2 => self.fetch_block_verbosity2(block_hash).await,
+            UtxoBlockFetchMode::TxidsWithGetRawTransaction => {
+                self.fetch_block_via_raw_txs(block_hash).await
+            }
+        }
+    }
+
+    async fn fetch_block_verbosity2(&self, block_hash: &str) -> Result<ParsedBlock> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": "rustody-btc",
@@ -203,15 +314,7 @@ impl UtxoRpcClient {
             .into_iter()
             .map(|tx| ParsedTx {
                 txid: tx.txid,
-                vout: tx
-                    .vout
-                    .into_iter()
-                    .map(|v| ParsedVout {
-                        value: v.value,
-                        n: v.n,
-                        addresses: v.script_pub_key.extract_addresses(),
-                    })
-                    .collect(),
+                vout: tx.vout.into_iter().map(ParsedVout::from).collect(),
             })
             .collect();
 
@@ -222,7 +325,7 @@ impl UtxoRpcClient {
         })
     }
 
-    async fn fetch_dogecoin_block(&self, block_hash: &str) -> Result<ParsedBlock> {
+    async fn fetch_block_via_raw_txs(&self, block_hash: &str) -> Result<ParsedBlock> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": "rustody-doge",
@@ -266,15 +369,7 @@ impl UtxoRpcClient {
         let raw_tx: RawTx = self.send_request(body).await?;
         Ok(ParsedTx {
             txid: raw_tx.txid,
-            vout: raw_tx
-                .vout
-                .into_iter()
-                .map(|v| ParsedVout {
-                    value: v.value,
-                    n: v.n,
-                    addresses: v.script_pub_key.extract_addresses(),
-                })
-                .collect(),
+            vout: raw_tx.vout.into_iter().map(ParsedVout::from).collect(),
         })
     }
 
@@ -313,15 +408,7 @@ impl UtxoRpcClient {
             if let Some(raw_tx) = res.result {
                 results.push(ParsedTx {
                     txid: raw_tx.txid,
-                    vout: raw_tx
-                        .vout
-                        .into_iter()
-                        .map(|v| ParsedVout {
-                            value: v.value,
-                            n: v.n,
-                            addresses: v.script_pub_key.extract_addresses(),
-                        })
-                        .collect(),
+                    vout: raw_tx.vout.into_iter().map(ParsedVout::from).collect(),
                 });
             } else if let Some(err) = res.error {
                 return Err(anyhow!(

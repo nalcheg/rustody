@@ -6,21 +6,41 @@ use futures::StreamExt;
 use rust_decimal::Decimal;
 use rustody_core::UtxoBlockPayload;
 use rustody_db::{
-    init_db_pool, insert_ingress_transaction, run_fixtures, run_migrations, IngressTransaction,
+    confirm_utxo_and_credit_balance, get_pending_utxos_for_finalization, init_db_pool,
+    insert_ingress_transaction, insert_utxo, mark_utxo_dropped, mark_utxo_spent, run_fixtures,
+    run_migrations, IngressTransaction, Utxo,
 };
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::env;
 use std::str::FromStr;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 mod cache;
-use cache::{start_address_cache, AddressCache};
+use cache::{is_bech32_address, start_address_cache, AddressCache};
 
 mod rpc;
-use rpc::{ParsedBlock, UtxoRpcClient};
+use rpc::{ParsedBlock, RawTxLookup, UtxoRpcClient};
+
+const COINBASE_MATURITY_CONFIRMATIONS: u64 = 100;
+
+fn read_u64_env(primary: &str, fallback: &str, default: u64) -> Result<u64> {
+    if let Ok(val) = env::var(primary) {
+        return val
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("Invalid u64 value for {primary}: {val}"));
+    }
+    if let Ok(val) = env::var(fallback) {
+        return val
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("Invalid u64 value for {fallback}: {val}"));
+    }
+    Ok(default)
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -47,6 +67,24 @@ async fn main() -> Result<()> {
     let rpc_url = env::var(&rpc_env_key).with_context(|| format!("{rpc_env_key} must be set"))?;
     let nats_url = env::var("NATS_URL").context("NATS_URL must be set")?;
     let db_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
+
+    let min_confirmations = read_u64_env(
+        &format!("{env_prefix}_MIN_CONFIRMATIONS"),
+        "UTXO_MIN_CONFIRMATIONS",
+        6,
+    )?;
+    let reorg_drop_blocks = read_u64_env(
+        &format!("{env_prefix}_REORG_DROP_BLOCKS"),
+        "UTXO_REORG_DROP_BLOCKS",
+        (min_confirmations * 2).max(12),
+    )?;
+
+    info!(
+        chain_id = %chain_id,
+        min_confirmations,
+        reorg_drop_blocks,
+        "Loaded UTXO confirmation configuration"
+    );
 
     info!("Initializing database pool");
     let pool = init_db_pool(&db_url)
@@ -178,6 +216,16 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                finalize_pending_utxos(
+                    &pool,
+                    &rpc_client,
+                    &chain_id,
+                    &native_asset_id,
+                    min_confirmations,
+                    reorg_drop_blocks,
+                )
+                .await;
+
                 if let Err(e) = msg.ack().await {
                     error!(block_hash = %block_hash, error = %e, "Failed to ack message");
                 } else {
@@ -213,37 +261,56 @@ async fn process_block(
     );
 
     let multiplier = Decimal::from(10u64.pow(decimals));
+    let mut db_tx = pool.begin().await?;
 
     for tx in block.transactions {
         let mut deposits: HashMap<Uuid, BigDecimal> = HashMap::new();
+        let mut tracked_utxos: Vec<Utxo> = Vec::new();
+        let now = chrono::Utc::now().naive_utc();
 
         for vout in tx.vout {
             if vout.value <= Decimal::ZERO {
                 continue;
             }
 
-            for addr in vout.addresses {
-                let matched_id = address_cache
-                    .get(&addr)
+            let matched_id = vout.addresses.iter().find_map(|addr| {
+                address_cache
+                    .get(addr)
                     .map(|entry| *entry.value())
                     .or_else(|| {
-                        if addr.starts_with("bc1") || addr.starts_with("tb1") {
+                        if is_bech32_address(addr) {
                             address_cache
                                 .get(&addr.to_lowercase())
                                 .map(|entry| *entry.value())
                         } else {
                             None
                         }
-                    });
+                    })
+            });
 
-                if let Some(address_id) = matched_id {
-                    let base_units = (vout.value * multiplier).trunc();
-                    let amount_dec = BigDecimal::from_str(&base_units.to_string())?;
-                    let current = deposits
-                        .entry(address_id)
-                        .or_insert_with(|| BigDecimal::from(0));
-                    *current += amount_dec;
-                }
+            if let Some(address_id) = matched_id {
+                let base_units = (vout.value * multiplier).trunc();
+                let amount_dec = BigDecimal::from_str(&base_units.to_string())?;
+                let current = deposits
+                    .entry(address_id)
+                    .or_insert_with(|| BigDecimal::from(0));
+                *current += amount_dec.clone();
+
+                tracked_utxos.push(Utxo {
+                    id: Uuid::new_v4(),
+                    chain_id: chain_id.to_string(),
+                    address_id,
+                    tx_hash: tx.txid.clone(),
+                    vout: vout.n as i32,
+                    amount: amount_dec,
+                    script_pubkey: vout.script_pubkey,
+                    block_number: block_height,
+                    status: "PENDING".to_string(),
+                    locked_by_tx_id: None,
+                    spent_tx_hash: None,
+                    created_at: now,
+                    updated_at: now,
+                });
             }
         }
 
@@ -264,14 +331,199 @@ async fn process_block(
                 asset_id: native_asset_id.to_string(),
                 block_number: block_height,
                 status: "PENDING".to_string(),
-                created_at: chrono::Utc::now().naive_utc(),
+                created_at: now,
             };
 
-            insert_ingress_transaction(pool, ingress_tx)
+            insert_ingress_transaction(&mut *db_tx, ingress_tx)
                 .await
                 .context("Failed to insert ingress transaction")?;
         }
+
+        for utxo in tracked_utxos {
+            insert_utxo(&mut *db_tx, utxo)
+                .await
+                .context("Failed to insert UTXO")?;
+        }
     }
 
+    db_tx
+        .commit()
+        .await
+        .context("Failed to commit block database transaction")?;
+
     Ok(())
+}
+
+async fn finalize_pending_utxos(
+    pool: &PgPool,
+    rpc_client: &UtxoRpcClient,
+    chain_id: &str,
+    native_asset_id: &str,
+    min_confirmations: u64,
+    reorg_drop_blocks: u64,
+) {
+    let best_height = match rpc_client.get_block_count().await {
+        Ok(h) => h,
+        Err(e) => {
+            error!(chain_id, error = %e, "Failed to fetch block count for UTXO finalization");
+            return;
+        }
+    };
+
+    let candidates = match get_pending_utxos_for_finalization(
+        pool,
+        chain_id,
+        best_height as i64,
+        min_confirmations as i64,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            error!(chain_id, error = %e, "Failed to query pending UTXOs for finalization");
+            return;
+        }
+    };
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    info!(
+        chain_id,
+        best_height,
+        candidate_count = candidates.len(),
+        "Checking pending UTXOs for finalization"
+    );
+
+    for utxo in candidates {
+        let vout = match u32::try_from(utxo.vout) {
+            Ok(v) => v,
+            Err(_) => {
+                error!(utxo_id = %utxo.id, vout = utxo.vout, "Invalid negative vout on UTXO");
+                continue;
+            }
+        };
+
+        let txout = match rpc_client.get_tx_out(&utxo.tx_hash, vout, false).await {
+            Ok(res) => res,
+            Err(e) => {
+                error!(
+                    utxo_id = %utxo.id,
+                    tx_hash = %utxo.tx_hash,
+                    vout,
+                    error = %e,
+                    "Failed to query gettxout during finalization"
+                );
+                continue;
+            }
+        };
+
+        match txout {
+            Some(txout) => {
+                let needed = if txout.coinbase {
+                    COINBASE_MATURITY_CONFIRMATIONS.max(min_confirmations)
+                } else {
+                    min_confirmations
+                };
+
+                if txout.confirmations < needed {
+                    continue;
+                }
+
+                match confirm_utxo_and_credit_balance(pool, &utxo, native_asset_id).await {
+                    Ok(true) => {
+                        info!(
+                            utxo_id = %utxo.id,
+                            tx_hash = %utxo.tx_hash,
+                            vout,
+                            address_id = %utxo.address_id,
+                            amount = %utxo.amount,
+                            confirmations = txout.confirmations,
+                            coinbase = txout.coinbase,
+                            bestblock = %txout.bestblock,
+                            "UTXO confirmed as AVAILABLE and balance credited"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        error!(
+                            utxo_id = %utxo.id,
+                            tx_hash = %utxo.tx_hash,
+                            vout,
+                            error = %e,
+                            "Failed to confirm UTXO and credit balance"
+                        );
+                    }
+                }
+            }
+            None => match rpc_client.lookup_raw_transaction(&utxo.tx_hash).await {
+                Ok(RawTxLookup::Confirmed { confirmations }) => {
+                    match mark_utxo_spent(pool, &utxo, native_asset_id).await {
+                        Ok(true) => {
+                            warn!(
+                                utxo_id = %utxo.id,
+                                tx_hash = %utxo.tx_hash,
+                                vout,
+                                confirmations,
+                                "UTXO was confirmed and already spent before finalization; marked SPENT without crediting balance"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            error!(
+                                utxo_id = %utxo.id,
+                                tx_hash = %utxo.tx_hash,
+                                vout,
+                                error = %e,
+                                "Failed to mark UTXO as SPENT"
+                            );
+                        }
+                    }
+                }
+                Ok(RawTxLookup::InMempool) => {}
+                Ok(RawTxLookup::NotFound) => {
+                    let Some(block_number) = utxo.block_number else {
+                        continue;
+                    };
+
+                    if (best_height as i64).saturating_sub(block_number) >= reorg_drop_blocks as i64
+                    {
+                        match mark_utxo_dropped(pool, &utxo, native_asset_id).await {
+                            Ok(true) => {
+                                warn!(
+                                    utxo_id = %utxo.id,
+                                    tx_hash = %utxo.tx_hash,
+                                    vout,
+                                    block_number,
+                                    best_height,
+                                    reorg_drop_blocks,
+                                    "UTXO missing from chainstate and mempool past drop threshold; marked DROPPED"
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                error!(
+                                    utxo_id = %utxo.id,
+                                    tx_hash = %utxo.tx_hash,
+                                    vout,
+                                    error = %e,
+                                    "Failed to mark UTXO as DROPPED"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        utxo_id = %utxo.id,
+                        tx_hash = %utxo.tx_hash,
+                        vout,
+                        error = %e,
+                        "Failed to query getrawtransaction during finalization"
+                    );
+                }
+            },
+        }
+    }
 }

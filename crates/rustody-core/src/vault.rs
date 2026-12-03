@@ -23,7 +23,8 @@ struct VaultResponse<T> {
 #[derive(Debug, Deserialize)]
 pub struct VaultKeyData {
     pub uuid: String,
-    pub network: Option<String>,
+    pub label: Option<String>,
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,25 +65,17 @@ impl VaultClient {
         Self::new(base_url, token)
     }
 
-    pub async fn create_key(
+    async fn post_vault<T: serde::de::DeserializeOwned>(
         &self,
-        network_id: &str,
-        key_uuid: Uuid,
-        label: Option<&str>,
-    ) -> Result<VaultKeyData, VaultError> {
-        let url = format!("{}/v1/{}/genkey", self.base_url, network_id);
-        let mut body = serde_json::json!({
-            "uuid": key_uuid.to_string(),
-        });
-        if let Some(l) = label {
-            body["label"] = serde_json::json!(l);
-        }
-
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, VaultError> {
+        let url = format!("{}{}", self.base_url, path);
         let resp = self
             .client
             .post(&url)
             .header("X-Vault-Token", &self.token)
-            .json(&body)
+            .json(body)
             .send()
             .await?;
 
@@ -90,7 +83,7 @@ impl VaultClient {
         let text = resp.text().await?;
 
         if status.is_success() {
-            let data: VaultResponse<VaultKeyData> =
+            let data: VaultResponse<T> =
                 serde_json::from_str(&text).map_err(|e| VaultError::Api {
                     status,
                     message: format!("Failed to parse response: {}", e),
@@ -103,6 +96,8 @@ impl VaultClient {
 
             if status == StatusCode::BAD_REQUEST && error_msg.contains("already exists") {
                 Err(VaultError::KeyAlreadyExists)
+            } else if status == StatusCode::BAD_REQUEST && error_msg.contains("key not found") {
+                Err(VaultError::KeyNotFound)
             } else {
                 Err(VaultError::Api {
                     status,
@@ -112,49 +107,31 @@ impl VaultClient {
         }
     }
 
+    pub async fn create_key(
+        &self,
+        network_id: &str,
+        key_uuid: Uuid,
+        label: Option<&str>,
+    ) -> Result<VaultKeyData, VaultError> {
+        let path = format!("/v1/{}/generate/{}", network_id, key_uuid);
+        let body = match label {
+            Some(l) => serde_json::json!({ "label": l }),
+            None => serde_json::json!({}),
+        };
+        self.post_vault(&path, &body).await
+    }
+
     pub async fn derive_address(
         &self,
         network_id: &str,
         key_uuid: Uuid,
         derivation_path: &str,
     ) -> Result<VaultAddressData, VaultError> {
-        let url = format!("{}/v1/{}/address/{}", self.base_url, network_id, key_uuid);
+        let path = format!("/v1/{}/address/{}", network_id, key_uuid);
         let body = serde_json::json!({
             "derivation_path": derivation_path
         });
-
-        let resp = self
-            .client
-            .post(&url)
-            .header("X-Vault-Token", &self.token)
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let text = resp.text().await?;
-
-        if status.is_success() {
-            let data: VaultResponse<VaultAddressData> =
-                serde_json::from_str(&text).map_err(|e| VaultError::Api {
-                    status,
-                    message: format!("Failed to parse response: {}", e),
-                })?;
-            Ok(data.data)
-        } else {
-            let error_msg = serde_json::from_str::<VaultErrorResponse>(&text)
-                .map(|e| e.errors.join(", "))
-                .unwrap_or_else(|_| text);
-
-            if status == StatusCode::BAD_REQUEST && error_msg.contains("key not found") {
-                Err(VaultError::KeyNotFound)
-            } else {
-                Err(VaultError::Api {
-                    status,
-                    message: error_msg,
-                })
-            }
-        }
+        self.post_vault(&path, &body).await
     }
 
     pub async fn sign_evm_transaction(
@@ -164,44 +141,12 @@ impl VaultClient {
         derivation_path: &str,
         unsigned_tx: &str,
     ) -> Result<EvmSignedTxData, VaultError> {
-        let url = format!("{}/v1/{}/sign/{}", self.base_url, network_id, key_uuid);
+        let path = format!("/v1/{}/sign/{}", network_id, key_uuid);
         let body = serde_json::json!({
             "derivation_path": derivation_path,
             "unsigned_tx": unsigned_tx,
         });
-
-        let resp = self
-            .client
-            .post(&url)
-            .header("X-Vault-Token", &self.token)
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let text = resp.text().await?;
-
-        if status.is_success() {
-            let data: VaultResponse<EvmSignedTxData> =
-                serde_json::from_str(&text).map_err(|e| VaultError::Api {
-                    status,
-                    message: format!("Failed to parse response: {}", e),
-                })?;
-            Ok(data.data)
-        } else {
-            let error_msg = serde_json::from_str::<VaultErrorResponse>(&text)
-                .map(|e| e.errors.join(", "))
-                .unwrap_or_else(|_| text);
-
-            if status == StatusCode::BAD_REQUEST && error_msg.contains("key not found") {
-                Err(VaultError::KeyNotFound)
-            } else {
-                Err(VaultError::Api {
-                    status,
-                    message: error_msg,
-                })
-            }
-        }
+        self.post_vault(&path, &body).await
     }
 
     pub async fn sign_tron_transaction(
@@ -211,44 +156,12 @@ impl VaultClient {
         derivation_path: &str,
         txid: &str,
     ) -> Result<TronSignedTxData, VaultError> {
-        let url = format!("{}/v1/{}/sign/{}", self.base_url, network_id, key_uuid);
+        let path = format!("/v1/{}/sign/{}", network_id, key_uuid);
         let body = serde_json::json!({
             "derivation_path": derivation_path,
             "txid": txid,
         });
-
-        let resp = self
-            .client
-            .post(&url)
-            .header("X-Vault-Token", &self.token)
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let text = resp.text().await?;
-
-        if status.is_success() {
-            let data: VaultResponse<TronSignedTxData> =
-                serde_json::from_str(&text).map_err(|e| VaultError::Api {
-                    status,
-                    message: format!("Failed to parse response: {}", e),
-                })?;
-            Ok(data.data)
-        } else {
-            let error_msg = serde_json::from_str::<VaultErrorResponse>(&text)
-                .map(|e| e.errors.join(", "))
-                .unwrap_or_else(|_| text);
-
-            if status == StatusCode::BAD_REQUEST && error_msg.contains("key not found") {
-                Err(VaultError::KeyNotFound)
-            } else {
-                Err(VaultError::Api {
-                    status,
-                    message: error_msg,
-                })
-            }
-        }
+        self.post_vault(&path, &body).await
     }
 }
 
@@ -262,16 +175,25 @@ pub struct TronSignedTxData {
     pub signature: String,
 }
 
-pub fn coin_type_for_network(network_id: &str) -> Option<u32> {
+pub fn purpose_and_coin_type_for_network(network_id: &str) -> Option<(u32, u32)> {
     match network_id {
-        "evm" => Some(60),
-        "tron" => Some(195),
-        "btc" => Some(0),
+        "evm" => Some((44, 60)),
+        "tron" => Some((44, 195)),
+        "btc" => Some((84, 0)),
+        "btc-testnet" | "btc-regtest" => Some((84, 1)),
+        "ltc" => Some((84, 2)),
+        "ltc-testnet" | "ltc-regtest" => Some((84, 1)),
+        "doge" => Some((44, 3)),
+        "doge-testnet" | "doge-regtest" => Some((44, 1)),
         _ => None,
     }
 }
 
+pub fn coin_type_for_network(network_id: &str) -> Option<u32> {
+    purpose_and_coin_type_for_network(network_id).map(|(_, coin_type)| coin_type)
+}
+
 pub fn derivation_path_for_network(network_id: &str, index: u32) -> Option<String> {
-    coin_type_for_network(network_id)
-        .map(|coin_type| format!("m/44'/{}'/0'/0'/{}'", coin_type, index))
+    purpose_and_coin_type_for_network(network_id)
+        .map(|(purpose, coin_type)| format!("m/{}'/{}'/0'/0'/{}'", purpose, coin_type, index))
 }

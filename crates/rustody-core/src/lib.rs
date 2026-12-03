@@ -59,9 +59,3 @@ pub struct EvmTxRequestPayload {
 pub struct UtxoBlockPayload {
     pub block_hash: String,
 }
-
-pub fn is_dogecoin(chain_id: &str) -> bool {
-    const DOGECOIN_CHAIN_IDS: &[&str] = &["doge", "doge-testnet", "dogecoin", "dogecoin-testnet"];
-    let id_lower = chain_id.to_ascii_lowercase();
-    DOGECOIN_CHAIN_IDS.iter().any(|&c| c == id_lower) || id_lower.starts_with("doge")
-}
