@@ -5,7 +5,10 @@ use axum::{
 };
 use bigdecimal::BigDecimal;
 use rustody_api_utils::{AppError, AppState, ErrorResponse, TenantAuth};
-use rustody_core::{derivation_path_for_network, EvmTxRequestPayload, VaultError};
+use rustody_core::{
+    default_dust_limit_for_chain, derivation_path_for_network, is_utxo_chain, EvmTxRequestPayload,
+    UtxoTxRequestPayload, VaultError,
+};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use utoipa::ToSchema;
@@ -123,7 +126,7 @@ pub struct CreateTxRequest {
     pub chain_id: String,
     pub asset_id: String,
     pub amount: String,
-    pub from_address: String,
+    pub from_address: Option<String>,
     pub to_address: String,
 }
 
@@ -201,6 +204,36 @@ fn is_valid_evm_address(addr: &str) -> bool {
     clean.len() == 40 && clean.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+fn is_valid_utxo_address(chain_id: &str, addr: &str) -> bool {
+    let trimmed = addr.trim();
+    match chain_id {
+        "btc" => validate_segwit_address(trimmed, "bc"),
+        "btc-testnet3" | "btc-testnet4" => validate_segwit_address(trimmed, "tb"),
+        "btc-regtest" => validate_segwit_address(trimmed, "bcrt"),
+        "ltc" => validate_segwit_address(trimmed, "ltc"),
+        "ltc-testnet" => validate_segwit_address(trimmed, "tltc"),
+        "ltc-regtest" => validate_segwit_address(trimmed, "rltc"),
+        "doge" => validate_base58check_p2pkh(trimmed, 0x1e),
+        "doge-testnet" => validate_base58check_p2pkh(trimmed, 0x71),
+        "doge-regtest" => validate_base58check_p2pkh(trimmed, 0x6f),
+        _ => false,
+    }
+}
+
+fn validate_segwit_address(addr: &str, expected_hrp: &str) -> bool {
+    let Ok((hrp, _version, program)) = bech32::segwit::decode(addr) else {
+        return false;
+    };
+    hrp.as_str().eq_ignore_ascii_case(expected_hrp) && !program.is_empty()
+}
+
+fn validate_base58check_p2pkh(addr: &str, expected_version: u8) -> bool {
+    let Ok(decoded) = bs58::decode(addr).with_check(None).into_vec() else {
+        return false;
+    };
+    decoded.len() == 21 && decoded[0] == expected_version
+}
+
 #[utoipa::path(
     post,
     path = "/createtx",
@@ -228,12 +261,6 @@ pub async fn create_tx(
     if payload.asset_id.trim().is_empty() {
         return Err(AppError::BadRequest("asset_id cannot be empty".into()));
     }
-    if !is_valid_evm_address(&payload.from_address) {
-        return Err(AppError::BadRequest("Invalid from_address format".into()));
-    }
-    if !is_valid_evm_address(&payload.to_address) {
-        return Err(AppError::BadRequest("Invalid to_address format".into()));
-    }
 
     let chain = state.cache.get_chain(&payload.chain_id).ok_or_else(|| {
         AppError::BadRequest(format!("Unsupported chain_id: {}", payload.chain_id))
@@ -249,12 +276,36 @@ pub async fn create_tx(
             ))
         })?;
 
+    if is_utxo_chain(&payload.chain_id) {
+        return create_utxo_tx(
+            state,
+            tenant_id,
+            payload,
+            &chain.network_id,
+            asset.decimals as u32,
+        )
+        .await;
+    }
+
+    let from_address = payload
+        .from_address
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("from_address is required for EVM chains".into()))?;
+
+    if !is_valid_evm_address(from_address) {
+        return Err(AppError::BadRequest("Invalid from_address format".into()));
+    }
+    if !is_valid_evm_address(&payload.to_address) {
+        return Err(AppError::BadRequest("Invalid to_address format".into()));
+    }
+
     let base_amount_u256 = parse_amount_to_base_units(&payload.amount, asset.decimals as u32)?;
     let base_amount_str = base_amount_u256.to_string();
     let base_amount_bigdec = BigDecimal::from_str(&base_amount_str)
         .map_err(|e| AppError::Internal(format!("Failed to parse BigDecimal: {}", e)))?;
 
-    let from_lower = payload.from_address.to_lowercase();
+    let from_lower = from_address.to_lowercase();
     let sender_row = sqlx::query!(
         r#"
         SELECT id, derivation_path
@@ -277,7 +328,7 @@ pub async fn create_tx(
         chain_id: payload.chain_id.clone(),
         network_id: chain.network_id.clone(),
         asset_contract_address: asset.contract_address.clone(),
-        from_address: payload.from_address.clone(),
+        from_address: from_address.to_string(),
         to_address: payload.to_address.clone(),
         amount: base_amount_str,
         derivation_path: sender.derivation_path,
@@ -287,21 +338,131 @@ pub async fn create_tx(
     let serialized_nats = serde_json::to_vec(&nats_payload)
         .map_err(|e| AppError::Internal(format!("Failed to serialize NATS message: {}", e)))?;
 
+    queue_and_publish_egress_tx(
+        &state,
+        payload.id,
+        tenant_id,
+        &payload.chain_id,
+        Some(sender.id),
+        &payload.to_address,
+        base_amount_bigdec,
+        &payload.asset_id,
+        nats_topic,
+        serialized_nats,
+    )
+    .await
+}
+
+async fn create_utxo_tx(
+    state: TenantAppState,
+    tenant_id: Uuid,
+    payload: CreateTxRequest,
+    network_id: &str,
+    decimals: u32,
+) -> Result<Json<CreateTxResponse>, AppError> {
+    if decimals > 8 {
+        return Err(AppError::BadRequest(format!(
+            "Unsupported UTXO asset decimals: {}",
+            decimals
+        )));
+    }
+    if !is_valid_utxo_address(&payload.chain_id, &payload.to_address) {
+        return Err(AppError::BadRequest(format!(
+            "Invalid to_address format for chain '{}'",
+            payload.chain_id
+        )));
+    }
+
+    let base_amount_u256 = parse_amount_to_base_units(&payload.amount, decimals)?;
+    let amount_u64: u64 = base_amount_u256
+        .try_into()
+        .map_err(|_| AppError::BadRequest("Amount exceeds maximum supported satoshis".into()))?;
+
+    let dust_limit = default_dust_limit_for_chain(&payload.chain_id).unwrap_or(546);
+    if amount_u64 < dust_limit {
+        return Err(AppError::BadRequest(format!(
+            "Amount must be at least dust limit ({} base units)",
+            dust_limit
+        )));
+    }
+
+    let base_amount_bigdec = BigDecimal::from(amount_u64);
+    let env_prefix = payload.chain_id.to_uppercase().replace('-', "_");
+    let stream_name = format!("UTXO_TX_REQUEST_{}", env_prefix);
+    let nats_topic = format!("utxo.tx.request.{}", payload.chain_id);
+
+    state
+        .jetstream
+        .get_or_create_stream(async_nats::jetstream::stream::Config {
+            name: stream_name,
+            subjects: vec![nats_topic.clone()],
+            max_age: std::time::Duration::from_secs(86400),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to initialize NATS stream: {}", e))
+        })?;
+
+    let nats_payload = UtxoTxRequestPayload {
+        id: payload.id,
+        tenant_id,
+        chain_id: payload.chain_id.clone(),
+        network_id: network_id.to_string(),
+        asset_id: payload.asset_id.clone(),
+        to_address: payload.to_address.clone(),
+        amount: amount_u64,
+    };
+
+    let serialized_nats = serde_json::to_vec(&nats_payload)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize NATS message: {}", e)))?;
+
+    queue_and_publish_egress_tx(
+        &state,
+        payload.id,
+        tenant_id,
+        &payload.chain_id,
+        None,
+        &payload.to_address,
+        base_amount_bigdec,
+        &payload.asset_id,
+        nats_topic,
+        serialized_nats,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn queue_and_publish_egress_tx(
+    state: &TenantAppState,
+    tx_id: Uuid,
+    tenant_id: Uuid,
+    chain_id: &str,
+    address_id: Option<Uuid>,
+    to_address: &str,
+    amount: BigDecimal,
+    asset_id: &str,
+    nats_topic: String,
+    serialized_nats: Vec<u8>,
+) -> Result<Json<CreateTxResponse>, AppError> {
     let mut db_tx = state.base.pool.begin().await?;
 
-    let insert_result = sqlx::query!(
+    let insert_result = sqlx::query(
         r#"
         INSERT INTO egress_transactions (
-            id, chain_id, address_id, tx_hash, amount, asset_id, block_number, status, created_at
+            id, tenant_id, chain_id, address_id, tx_hash, to_address,
+            amount, asset_id, block_number, status, created_at, updated_at
         )
-        VALUES ($1, $2, $3, NULL, $4, $5, NULL, 'QUEUED'::transaction_status, NOW())
+        VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, NULL, 'QUEUED'::transaction_status, NOW(), NOW())
         "#,
-        payload.id,
-        payload.chain_id,
-        sender.id,
-        base_amount_bigdec,
-        payload.asset_id
     )
+    .bind(tx_id)
+    .bind(tenant_id)
+    .bind(chain_id)
+    .bind(address_id)
+    .bind(to_address)
+    .bind(amount)
+    .bind(asset_id)
     .execute(&mut *db_tx)
     .await;
 
@@ -310,7 +471,7 @@ pub async fn create_tx(
             if db_err.is_unique_violation() {
                 return Err(AppError::Conflict(format!(
                     "Transaction with id '{}' already exists",
-                    payload.id
+                    tx_id
                 )));
             }
         }
@@ -343,7 +504,7 @@ pub async fn create_tx(
     db_tx.commit().await?;
 
     Ok(Json(CreateTxResponse {
-        id: payload.id,
+        id: tx_id,
         status: "QUEUED".into(),
     }))
 }

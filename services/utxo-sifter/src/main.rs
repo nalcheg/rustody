@@ -6,15 +6,15 @@ use futures::StreamExt;
 use rust_decimal::Decimal;
 use rustody_core::UtxoBlockPayload;
 use rustody_db::{
-    confirm_utxo_and_credit_balance, get_pending_utxos_for_finalization, init_db_pool,
+    confirm_utxo, get_egress_change_vouts, get_pending_utxos_for_finalization, init_db_pool,
     insert_ingress_transaction, insert_utxo, mark_utxo_dropped, mark_utxo_spent, run_fixtures,
-    run_migrations, IngressTransaction, Utxo,
+    run_migrations, spawn_balance_worker, BalanceUpdate, IngressTransaction, Utxo,
 };
 use sqlx::PgPool;
-use std::collections::HashMap;
 use std::env;
 use std::str::FromStr;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -90,6 +90,8 @@ async fn main() -> Result<()> {
     let pool = init_db_pool(&db_url)
         .await
         .context("Failed to init DB pool")?;
+
+    let balance_tx = spawn_balance_worker(pool.clone(), 256);
 
     info!("Running database migrations");
     run_migrations(&pool)
@@ -219,6 +221,7 @@ async fn main() -> Result<()> {
                 finalize_pending_utxos(
                     &pool,
                     &rpc_client,
+                    &balance_tx,
                     &chain_id,
                     &native_asset_id,
                     min_confirmations,
@@ -263,10 +266,14 @@ async fn process_block(
     let multiplier = Decimal::from(10u64.pow(decimals));
     let mut db_tx = pool.begin().await?;
 
+    let tx_hashes: Vec<String> = block.transactions.iter().map(|t| t.txid.clone()).collect();
+    let egress_change_vouts = get_egress_change_vouts(&mut *db_tx, chain_id, &tx_hashes)
+        .await
+        .context("Failed to query egress change_vout mapping for block")?;
+
     for tx in block.transactions {
-        let mut deposits: HashMap<Uuid, BigDecimal> = HashMap::new();
-        let mut tracked_utxos: Vec<Utxo> = Vec::new();
         let now = chrono::Utc::now().naive_utc();
+        let egress_change_vout = egress_change_vouts.get(&tx.txid).copied().flatten();
 
         for vout in tx.vout {
             if vout.value <= Decimal::ZERO {
@@ -291,58 +298,65 @@ async fn process_block(
             if let Some(address_id) = matched_id {
                 let base_units = (vout.value * multiplier).trunc();
                 let amount_dec = BigDecimal::from_str(&base_units.to_string())?;
-                let current = deposits
-                    .entry(address_id)
-                    .or_insert_with(|| BigDecimal::from(0));
-                *current += amount_dec.clone();
+                let vout_idx = vout.n as i32;
+                let is_change = egress_change_vout == Some(vout_idx);
 
-                tracked_utxos.push(Utxo {
+                let utxo = Utxo {
                     id: Uuid::new_v4(),
                     chain_id: chain_id.to_string(),
                     address_id,
                     tx_hash: tx.txid.clone(),
-                    vout: vout.n as i32,
-                    amount: amount_dec,
+                    vout: vout_idx,
+                    amount: amount_dec.clone(),
                     script_pubkey: vout.script_pubkey,
                     block_number: block_height,
                     status: "PENDING".to_string(),
+                    is_change,
                     locked_by_tx_id: None,
                     spent_tx_hash: None,
                     created_at: now,
                     updated_at: now,
-                });
+                };
+
+                insert_utxo(&mut *db_tx, utxo)
+                    .await
+                    .context("Failed to insert UTXO")?;
+
+                if is_change {
+                    info!(
+                        tx_hash = %tx.txid,
+                        vout = vout_idx,
+                        address_id = %address_id,
+                        amount = %amount_dec,
+                        "Recorded change output from egress transaction without creating ingress deposit"
+                    );
+                } else {
+                    info!(
+                        tx_hash = %tx.txid,
+                        vout = vout_idx,
+                        address_id = %address_id,
+                        amount = %amount_dec,
+                        "Identified tracked deposit"
+                    );
+
+                    let ingress_tx = IngressTransaction {
+                        id: Uuid::new_v4(),
+                        chain_id: chain_id.to_string(),
+                        address_id,
+                        tx_hash: tx.txid.clone(),
+                        output_index: vout_idx,
+                        amount: amount_dec,
+                        asset_id: native_asset_id.to_string(),
+                        block_number: block_height,
+                        status: "PENDING".to_string(),
+                        created_at: now,
+                    };
+
+                    insert_ingress_transaction(&mut *db_tx, ingress_tx)
+                        .await
+                        .context("Failed to insert ingress transaction")?;
+                }
             }
-        }
-
-        for (address_id, total_amount) in deposits {
-            info!(
-                tx_hash = %tx.txid,
-                address_id = %address_id,
-                amount = %total_amount,
-                "Identified tracked deposit"
-            );
-
-            let ingress_tx = IngressTransaction {
-                id: Uuid::new_v4(),
-                chain_id: chain_id.to_string(),
-                address_id,
-                tx_hash: tx.txid.clone(),
-                amount: total_amount,
-                asset_id: native_asset_id.to_string(),
-                block_number: block_height,
-                status: "PENDING".to_string(),
-                created_at: now,
-            };
-
-            insert_ingress_transaction(&mut *db_tx, ingress_tx)
-                .await
-                .context("Failed to insert ingress transaction")?;
-        }
-
-        for utxo in tracked_utxos {
-            insert_utxo(&mut *db_tx, utxo)
-                .await
-                .context("Failed to insert UTXO")?;
         }
     }
 
@@ -357,6 +371,7 @@ async fn process_block(
 async fn finalize_pending_utxos(
     pool: &PgPool,
     rpc_client: &UtxoRpcClient,
+    balance_tx: &mpsc::Sender<BalanceUpdate>,
     chain_id: &str,
     native_asset_id: &str,
     min_confirmations: u64,
@@ -431,18 +446,36 @@ async fn finalize_pending_utxos(
                     continue;
                 }
 
-                match confirm_utxo_and_credit_balance(pool, &utxo, native_asset_id).await {
+                match confirm_utxo(pool, &utxo, native_asset_id).await {
                     Ok(true) => {
+                        if let Err(e) = balance_tx
+                            .send(BalanceUpdate {
+                                address_id: utxo.address_id,
+                                chain_id: utxo.chain_id.clone(),
+                                asset_id: native_asset_id.to_string(),
+                                delta: utxo.amount.clone(),
+                            })
+                            .await
+                        {
+                            error!(
+                                utxo_id = %utxo.id,
+                                address_id = %utxo.address_id,
+                                error = %e,
+                                "Failed to enqueue balance credit update"
+                            );
+                        }
+
                         info!(
                             utxo_id = %utxo.id,
                             tx_hash = %utxo.tx_hash,
                             vout,
                             address_id = %utxo.address_id,
                             amount = %utxo.amount,
+                            is_change = utxo.is_change,
                             confirmations = txout.confirmations,
                             coinbase = txout.coinbase,
                             bestblock = %txout.bestblock,
-                            "UTXO confirmed as AVAILABLE and balance credited"
+                            "UTXO confirmed as AVAILABLE and balance credit enqueued"
                         );
                     }
                     Ok(false) => {}

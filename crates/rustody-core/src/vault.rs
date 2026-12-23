@@ -1,5 +1,5 @@
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -163,6 +163,35 @@ impl VaultClient {
         });
         self.post_vault(&path, &body).await
     }
+
+    pub async fn sign_utxo_transaction(
+        &self,
+        network_id: &str,
+        key_uuid: Uuid,
+        unsigned_tx: &str,
+        inputs: &[UtxoSignInput],
+    ) -> Result<UtxoSignedTxData, VaultError> {
+        let path = format!("/v1/{}/sign/{}", network_id, key_uuid);
+        let body = serde_json::json!({
+            "unsigned_tx": unsigned_tx,
+            "inputs": inputs,
+        });
+        self.post_vault(&path, &body).await
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UtxoSignInput {
+    pub derivation_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<i64>,
+    pub script_pubkey: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UtxoSignedTxData {
+    pub signed_tx: String,
+    pub txid: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

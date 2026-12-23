@@ -5,7 +5,7 @@ use thiserror::Error;
 pub mod vault;
 pub use vault::{
     coin_type_for_network, derivation_path_for_network, EvmSignedTxData, TronSignedTxData,
-    VaultClient, VaultError,
+    UtxoSignInput, UtxoSignedTxData, VaultClient, VaultError,
 };
 
 #[derive(Debug, Error)]
@@ -30,6 +30,7 @@ pub struct EvmTx {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvmTokenTransfer {
     pub hash: String,
+    pub log_index: u64,
     pub token_address: String,
     pub from: String,
     pub to: String,
@@ -58,4 +59,41 @@ pub struct EvmTxRequestPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UtxoBlockPayload {
     pub block_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtxoTxRequestPayload {
+    pub id: uuid::Uuid,
+    pub tenant_id: uuid::Uuid,
+    pub chain_id: String,
+    pub network_id: String,
+    pub asset_id: String,
+    pub to_address: String,
+    pub amount: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UtxoScriptType {
+    SegWitV0,
+    LegacyP2PKH,
+}
+
+pub fn utxo_script_type_for_chain(chain_id: &str) -> Option<UtxoScriptType> {
+    match chain_id {
+        "btc" | "btc-testnet3" | "btc-testnet4" | "btc-regtest" | "ltc" | "ltc-testnet"
+        | "ltc-regtest" => Some(UtxoScriptType::SegWitV0),
+        "doge" | "doge-testnet" | "doge-regtest" => Some(UtxoScriptType::LegacyP2PKH),
+        _ => None,
+    }
+}
+
+pub fn is_utxo_chain(chain_id: &str) -> bool {
+    utxo_script_type_for_chain(chain_id).is_some()
+}
+
+pub fn default_dust_limit_for_chain(chain_id: &str) -> Option<u64> {
+    match utxo_script_type_for_chain(chain_id)? {
+        UtxoScriptType::SegWitV0 => Some(546),
+        UtxoScriptType::LegacyP2PKH => Some(100_000),
+    }
 }

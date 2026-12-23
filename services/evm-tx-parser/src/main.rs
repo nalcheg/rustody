@@ -212,6 +212,7 @@ async fn main() -> Result<()> {
                                         .unwrap_or_default();
                                     token_transfers.push(EvmTokenTransfer {
                                         hash: tx_hash,
+                                        log_index: log.log_index.unwrap_or(0),
                                         token_address: log.address().to_string(),
                                         from: decoded.inner.from.to_string(),
                                         to: decoded.inner.to.to_string(),
@@ -266,6 +267,7 @@ async fn main() -> Result<()> {
                                             chain_id: chain_id.clone(),
                                             address_id,
                                             tx_hash: tx.hash.clone(),
+                                            output_index: 0,
                                             amount,
                                             asset_id: native_asset_id.clone(),
                                             block_number: Some(block_number as i64),
@@ -332,6 +334,7 @@ async fn main() -> Result<()> {
                                         chain_id: chain_id.clone(),
                                         address_id,
                                         tx_hash: transfer.hash.clone(),
+                                        output_index: transfer.log_index as i32,
                                         amount,
                                         asset_id: asset_meta.id.clone(),
                                         block_number: Some(block_number as i64),

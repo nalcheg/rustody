@@ -463,13 +463,14 @@ CREATE TABLE ingress_transactions (
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
     address_id UUID NOT NULL REFERENCES addresses(id),
     tx_hash VARCHAR(255) NOT NULL,
+    output_index INTEGER NOT NULL DEFAULT 0 CHECK (output_index >= 0),
     amount NUMERIC(78, 0) NOT NULL,
     asset_id VARCHAR(64) NOT NULL,
     block_number BIGINT,
     status transaction_status NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id),
-    UNIQUE (chain_id, tx_hash, address_id, asset_id)
+    UNIQUE (chain_id, tx_hash, address_id, asset_id, output_index)
 );
 CREATE INDEX idx_ingress_transactions_address_id ON ingress_transactions(address_id);
 CREATE INDEX idx_ingress_transactions_tx_hash ON ingress_transactions(tx_hash);
@@ -477,16 +478,22 @@ CREATE INDEX idx_ingress_transactions_chain_asset ON ingress_transactions(chain_
 
 CREATE TABLE egress_transactions (
     id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id),
     chain_id VARCHAR(32) NOT NULL REFERENCES chains(id),
-    address_id UUID NOT NULL REFERENCES addresses(id),
+    address_id UUID REFERENCES addresses(id),
     tx_hash VARCHAR(255),
+    to_address TEXT,
+    change_vout INTEGER CHECK (change_vout IS NULL OR change_vout >= 0),
+    fee NUMERIC(78, 0),
     amount NUMERIC(78, 0) NOT NULL,
     asset_id VARCHAR(64) NOT NULL,
     block_number BIGINT,
     status transaction_status NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
     FOREIGN KEY (asset_id, chain_id) REFERENCES assets(id, chain_id)
 );
+CREATE INDEX idx_egress_transactions_tenant_id ON egress_transactions(tenant_id);
 CREATE INDEX idx_egress_transactions_address_id ON egress_transactions(address_id);
 CREATE INDEX idx_egress_transactions_tx_hash ON egress_transactions(tx_hash);
 CREATE INDEX idx_egress_transactions_chain_asset ON egress_transactions(chain_id, asset_id);
@@ -518,6 +525,7 @@ CREATE TABLE utxos (
     script_pubkey TEXT NOT NULL,
     block_number BIGINT,
     status utxo_status NOT NULL DEFAULT 'PENDING',
+    is_change BOOLEAN NOT NULL DEFAULT FALSE,
     locked_by_tx_id UUID REFERENCES egress_transactions(id),
     spent_tx_hash VARCHAR(255),
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
