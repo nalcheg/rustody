@@ -96,7 +96,6 @@ The repository is structured as a Cargo workspace partitioned into domain librar
 rustody/
 ├── crates/
 │   ├── rustody-core/       # Domain types, Vault client, BIP-44 derivation utilities
-│   ├── rustody-crypto/     # Cryptographic memory safety wrappers (Zeroize)
 │   ├── rustody-db/         # SQLx migrations, schema fixtures, and DB access queries
 │   └── rustody-chains/     # Chain interaction interfaces and providers
 └── services/
@@ -115,7 +114,6 @@ rustody/
 | Component | Type | Status | Primary Responsibility |
 | :--- | :--- | :--- | :--- |
 | `crates/rustody-core` | Crate | **Active** | Core schemas, BIP-44 derivation paths, Vault HTTP client. |
-| `crates/rustody-crypto` | Crate | **Active** | Zeroizing memory wrappers for sensitive payloads. |
 | `crates/rustody-db` | Crate | **Active** | Postgres migrations, seed fixtures, connection pools, and queries. |
 | `crates/rustody-chains` | Crate | **Active** | Blockchain provider abstractions and network adapters. |
 | `manager-api` | Service | **Active** | Tenant creation, API key generation, Vault key initialization. |

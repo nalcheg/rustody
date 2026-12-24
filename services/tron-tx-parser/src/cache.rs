@@ -22,8 +22,6 @@ pub struct AssetMetadata {
     pub chain_id: String,
     pub contract_address: Option<String>,
     pub symbol: String,
-    #[allow(dead_code)]
-    pub decimals: i32,
     #[serde(default)]
     pub is_active: bool,
 }
@@ -123,7 +121,7 @@ pub async fn start_asset_cache(pool: PgPool, chain_id: String) -> anyhow::Result
 
     let rows = sqlx::query(
         r#"
-        SELECT id, chain_id, contract_address, symbol, decimals, (deleted_at IS NULL) as is_active
+        SELECT id, chain_id, contract_address, symbol, (deleted_at IS NULL) as is_active
         FROM assets
         WHERE chain_id = $1 AND deleted_at IS NULL
         "#,
@@ -142,7 +140,6 @@ pub async fn start_asset_cache(pool: PgPool, chain_id: String) -> anyhow::Result
                     chain_id: row.get("chain_id"),
                     contract_address: Some(addr),
                     symbol: row.get("symbol"),
-                    decimals: row.get("decimals"),
                     is_active: row.get("is_active"),
                 },
             );

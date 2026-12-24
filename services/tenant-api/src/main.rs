@@ -45,12 +45,11 @@ async fn main() -> anyhow::Result<()> {
     let nats_url =
         std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_string());
     let nats_client = async_nats::connect(&nats_url).await?;
-    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let jetstream = async_nats::jetstream::new(nats_client);
 
     let tenant_state = api::TenantAppState {
         base: base_state,
         cache,
-        nats: nats_client,
         jetstream,
     };
 

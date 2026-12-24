@@ -89,7 +89,6 @@ pub struct ProtoTransaction {
 #[derive(Debug, Clone)]
 pub struct BuiltTronTx {
     pub raw: TransactionRaw,
-    pub raw_bytes: Vec<u8>,
     pub txid: String,
 }
 
@@ -131,11 +130,7 @@ fn finalize_raw(
     let raw_bytes = raw.encode_to_vec();
     let txid = hex::encode(Sha256::digest(&raw_bytes));
 
-    Ok(BuiltTronTx {
-        raw,
-        raw_bytes,
-        txid,
-    })
+    Ok(BuiltTronTx { raw, txid })
 }
 
 pub fn encode_trc20_transfer_data(

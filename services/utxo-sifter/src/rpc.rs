@@ -150,8 +150,6 @@ pub struct UtxoRpcClient {
     client: Client,
     endpoint: Url,
     credentials: Option<(String, String)>,
-    #[allow(dead_code)]
-    chain_id: String,
     block_fetch_mode: UtxoBlockFetchMode,
 }
 
@@ -190,7 +188,6 @@ impl UtxoRpcClient {
             client,
             endpoint,
             credentials,
-            chain_id: chain_id.to_string(),
             block_fetch_mode,
         })
     }

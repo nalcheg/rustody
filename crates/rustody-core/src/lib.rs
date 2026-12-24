@@ -1,23 +1,10 @@
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 pub mod vault;
 pub use vault::{
     coin_type_for_network, derivation_path_for_network, EvmSignedTxData, TronSignedTxData,
     UtxoSignInput, UtxoSignedTxData, VaultClient, VaultError,
 };
-
-#[derive(Debug, Error)]
-pub enum CoreError {
-    #[error("Failed to generate address")]
-    AddressGenerationFailed,
-}
-
-#[async_trait]
-pub trait BlockchainProvider {
-    async fn generate_address(&self) -> Result<String, CoreError>;
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvmTx {

@@ -21,7 +21,6 @@ use crate::cache::SystemCache;
 pub struct TenantAppState {
     pub base: AppState,
     pub cache: SystemCache,
-    pub nats: async_nats::Client,
     pub jetstream: async_nats::jetstream::Context,
 }
 

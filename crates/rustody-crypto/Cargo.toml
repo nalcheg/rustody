@@ -1,7 +1,0 @@
-[package]
-name = "rustody-crypto"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-zeroize = { version = "1.9", features = ["derive"] }
