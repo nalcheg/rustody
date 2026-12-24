@@ -62,6 +62,25 @@ pub struct UtxoBlockPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TronBlockPayload {
+    pub block_number: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TronTxRequestPayload {
+    pub id: uuid::Uuid,
+    pub tenant_id: uuid::Uuid,
+    pub chain_id: String,
+    pub network_id: String,
+    pub asset_id: String,
+    pub contract_address: Option<String>,
+    pub from_address: String,
+    pub derivation_path: String,
+    pub to_address: String,
+    pub amount: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UtxoTxRequestPayload {
     pub id: uuid::Uuid,
     pub tenant_id: uuid::Uuid,

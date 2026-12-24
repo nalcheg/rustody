@@ -6,3 +6,12 @@ edition = "2021"
 [dependencies]
 rustody-core = { path = "../rustody-core" }
 async-trait = { workspace = true }
+bigdecimal = { workspace = true }
+bs58 = { version = "0.5", features = ["check"] }
+hex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+prost = "0.13"
+sha2 = "0.10"

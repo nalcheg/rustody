@@ -572,8 +572,8 @@ VALUES ('btc', 'btc', 'Bitcoin'),
        ('eth-sepolia', 'evm', 'Ethereum Sepolia'),
        ('polygon', 'evm', 'Polygon'),
        ('polygon-amoy', 'evm', 'Polygon Amoy'),
-       ('tron', 'tron', 'TRON'),
-       ('tron-nile', 'tron', 'TRON Nile')
+       ('tron', 'tron', 'TRON Mainnet'),
+       ('tron-nile', 'tron', 'TRON Nile Testnet')
 ON CONFLICT (id) DO UPDATE
 SET network_id = EXCLUDED.network_id,
     name = EXCLUDED.name;
@@ -595,6 +595,8 @@ VALUES ('eth', 'eth', NULL, 'ETH', 18),
        ('doge', 'doge-regtest', NULL, 'DOGE', 8),
        ('trx', 'tron', NULL, 'TRX', 6),
        ('trx', 'tron-nile', NULL, 'TRX', 6),
+       ('usdt', 'tron', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'USDT', 6),
+       ('usdt', 'tron-nile', 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'USDT', 6),
        ('mtk000', 'eth-sepolia', '0x65F1C26Ee920606D3A1Fd492A0628A22b99226EB', 'MTK000', 18)
 ON CONFLICT (id, chain_id) DO UPDATE
 SET contract_address = EXCLUDED.contract_address,

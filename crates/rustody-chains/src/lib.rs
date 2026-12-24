@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use rustody_core::{BlockchainProvider, CoreError};
 
+pub mod tron;
+
 /// EVM specific implementation for blockchain interactions.
 pub struct EVMProvider;
 

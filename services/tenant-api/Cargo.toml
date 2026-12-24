@@ -11,6 +11,7 @@ uuid.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 rustody-core = { version = "0.1.0", path = "../../crates/rustody-core" }
+rustody-chains = { version = "0.1.0", path = "../../crates/rustody-chains" }
 rustody-api-utils = { version = "0.1.0", path = "../../crates/rustody-api-utils" }
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
 async-nats = { workspace = true }

@@ -467,3 +467,46 @@ pub async fn finalize_utxo_broadcast(
     tx.commit().await?;
     Ok(())
 }
+
+pub async fn get_pending_ingress_for_finalization(
+    pool: &PgPool,
+    chain_id: &str,
+    max_block_number: i64,
+) -> Result<Vec<IngressTransaction>, sqlx::Error> {
+    sqlx::query_as::<_, IngressTransaction>(
+        r#"
+        SELECT id, chain_id, address_id, tx_hash, output_index, amount, asset_id,
+               block_number, status::text AS status, created_at
+        FROM ingress_transactions
+        WHERE chain_id = $1
+          AND status = 'PENDING'::transaction_status
+          AND block_number IS NOT NULL
+          AND block_number <= $2
+        ORDER BY block_number ASC, created_at ASC
+        "#,
+    )
+    .bind(chain_id)
+    .bind(max_block_number)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn transition_pending_ingress_status(
+    pool: &PgPool,
+    id: uuid::Uuid,
+    new_status: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE ingress_transactions
+        SET status = $2::transaction_status
+        WHERE id = $1 AND status = 'PENDING'::transaction_status
+        "#,
+    )
+    .bind(id)
+    .bind(new_status)
+    .execute(pool)
+    .await?;
+
+    Ok(res.rows_affected() == 1)
+}

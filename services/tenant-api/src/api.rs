@@ -5,9 +5,10 @@ use axum::{
 };
 use bigdecimal::BigDecimal;
 use rustody_api_utils::{AppError, AppState, ErrorResponse, TenantAuth};
+use rustody_chains::tron::validate_tron_address;
 use rustody_core::{
     default_dust_limit_for_chain, derivation_path_for_network, is_utxo_chain, EvmTxRequestPayload,
-    UtxoTxRequestPayload, VaultError,
+    TronTxRequestPayload, UtxoTxRequestPayload, VaultError,
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -287,6 +288,18 @@ pub async fn create_tx(
         .await;
     }
 
+    if chain.network_id == "tron" {
+        return create_tron_tx(
+            state,
+            tenant_id,
+            payload,
+            &chain.network_id,
+            asset.contract_address.clone(),
+            asset.decimals as u32,
+        )
+        .await;
+    }
+
     let from_address = payload
         .from_address
         .as_deref()
@@ -424,6 +437,96 @@ async fn create_utxo_tx(
         &payload.chain_id,
         None,
         &payload.to_address,
+        base_amount_bigdec,
+        &payload.asset_id,
+        nats_topic,
+        serialized_nats,
+    )
+    .await
+}
+
+async fn create_tron_tx(
+    state: TenantAppState,
+    tenant_id: Uuid,
+    payload: CreateTxRequest,
+    network_id: &str,
+    contract_address: Option<String>,
+    decimals: u32,
+) -> Result<Json<CreateTxResponse>, AppError> {
+    let from_address = payload
+        .from_address
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("from_address is required for TRON chains".into()))?;
+
+    if !validate_tron_address(from_address) {
+        return Err(AppError::BadRequest("Invalid TRON from_address".into()));
+    }
+    if !validate_tron_address(&payload.to_address) {
+        return Err(AppError::BadRequest("Invalid TRON to_address".into()));
+    }
+
+    let base_amount_u256 = parse_amount_to_base_units(&payload.amount, decimals)?;
+    let base_amount_str = base_amount_u256.to_string();
+    let base_amount_bigdec = BigDecimal::from_str(&base_amount_str)
+        .map_err(|e| AppError::Internal(format!("Failed to parse BigDecimal: {}", e)))?;
+
+    let sender_row: Option<(Uuid, String)> = sqlx::query_as(
+        r#"
+        SELECT id, derivation_path
+        FROM addresses
+        WHERE tenant_id = $1 AND network_id = 'tron' AND address_hash = $2
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(from_address.trim())
+    .fetch_optional(&state.base.pool)
+    .await?;
+
+    let (sender_id, derivation_path) = sender_row.ok_or_else(|| {
+        AppError::BadRequest("from_address does not belong to the authenticated tenant".into())
+    })?;
+
+    let env_prefix = payload.chain_id.to_uppercase().replace('-', "_");
+    let stream_name = format!("TRON_TX_REQUEST_{}", env_prefix);
+    let nats_topic = format!("tron.tx.request.{}", payload.chain_id);
+
+    state
+        .jetstream
+        .get_or_create_stream(async_nats::jetstream::stream::Config {
+            name: stream_name,
+            subjects: vec![nats_topic.clone()],
+            max_age: std::time::Duration::from_secs(86400),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to initialize NATS stream: {}", e))
+        })?;
+
+    let nats_payload = TronTxRequestPayload {
+        id: payload.id,
+        tenant_id,
+        chain_id: payload.chain_id.clone(),
+        network_id: network_id.to_string(),
+        asset_id: payload.asset_id.clone(),
+        contract_address,
+        from_address: from_address.trim().to_string(),
+        derivation_path,
+        to_address: payload.to_address.trim().to_string(),
+        amount: base_amount_str,
+    };
+
+    let serialized_nats = serde_json::to_vec(&nats_payload)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize NATS message: {}", e)))?;
+
+    queue_and_publish_egress_tx(
+        &state,
+        payload.id,
+        tenant_id,
+        &payload.chain_id,
+        Some(sender_id),
+        payload.to_address.trim(),
         base_amount_bigdec,
         &payload.asset_id,
         nats_topic,
