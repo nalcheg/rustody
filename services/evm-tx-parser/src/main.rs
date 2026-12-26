@@ -1,5 +1,5 @@
 use alloy::consensus::Transaction as _;
-use alloy::network::TransactionResponse;
+use alloy::network::{AnyNetwork, TransactionResponse};
 use alloy::primitives::B256;
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
@@ -66,7 +66,10 @@ async fn main() -> Result<()> {
     start_asset_listener(pool.clone(), chain_id.clone(), tracked_assets.clone()).await?;
 
     info!(url = %rpc_url, "Connecting to EVM RPC");
-    let provider = ProviderBuilder::new().connect(&rpc_url).await?;
+    let provider = ProviderBuilder::new()
+        .network::<AnyNetwork>()
+        .connect(&rpc_url)
+        .await?;
 
     info!("Connecting to NATS");
     let nats_client = async_nats::connect(&nats_url).await?;
@@ -162,9 +165,9 @@ async fn main() -> Result<()> {
                         }
                     };
 
-                    let transactions: Vec<EvmTx> = match block.transactions {
+                    let transactions: Vec<EvmTx> = match &block.transactions {
                         alloy::rpc::types::BlockTransactions::Full(txs) => txs
-                            .into_iter()
+                            .iter()
                             .map(|tx| EvmTx {
                                 hash: tx.tx_hash().to_string(),
                                 from: tx.from().to_string(),
