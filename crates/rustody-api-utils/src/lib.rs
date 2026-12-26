@@ -10,6 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::net::SocketAddr;
+use anyhow::Context;
 use thiserror::Error;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, Level};
@@ -50,6 +51,7 @@ pub enum AppError {
 }
 
 use utoipa::ToSchema;
+use rustody_db::{run_fixtures, run_migrations};
 
 #[derive(Serialize, ToSchema)]
 pub struct ErrorResponse {
@@ -173,12 +175,6 @@ pub async fn bootstrap_api(
 ) -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
-    tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .json()
-        .flatten_event(true)
-        .init();
-
     let app_env = std::env::var("APP_ENV").unwrap_or_else(|_| "development".into());
     if app_env != "prod" && app_env != "production" {
         if let Some(doc) = openapi {
@@ -202,8 +198,28 @@ pub async fn bootstrap_api(
 
 pub async fn create_app_state() -> anyhow::Result<AppState> {
     dotenvy::dotenv().ok();
+
+    tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .json()
+        .flatten_event(true)
+        .init();
+
     let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pool = rustody_db::init_db_pool(&db_url).await?;
     let vault = VaultClient::from_env();
+
+    info!("Running database migrations");
+    run_migrations(&pool)
+        .await
+        .context("Failed to run DB migrations")?;
+
+    if std::env::var("RUN_FIXTURES").unwrap_or_default() == "true" {
+        info!("Running database fixtures");
+        run_fixtures(&pool)
+            .await
+            .context("Failed to run DB fixtures")?;
+    }
+
     Ok(AppState { pool, vault })
 }

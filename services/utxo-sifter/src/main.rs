@@ -7,8 +7,8 @@ use rust_decimal::Decimal;
 use rustody_core::UtxoBlockPayload;
 use rustody_db::{
     confirm_utxo, get_egress_change_vouts, get_pending_utxos_for_finalization, init_db_pool,
-    insert_ingress_transaction, insert_utxo, mark_utxo_dropped, mark_utxo_spent, run_fixtures,
-    run_migrations, spawn_balance_worker, BalanceUpdate, IngressTransaction, Utxo,
+    insert_ingress_transaction, insert_utxo, mark_utxo_dropped, mark_utxo_spent,
+    spawn_balance_worker, BalanceUpdate, IngressTransaction, Utxo,
 };
 use sqlx::PgPool;
 use std::env;
@@ -92,18 +92,6 @@ async fn main() -> Result<()> {
         .context("Failed to init DB pool")?;
 
     let balance_tx = spawn_balance_worker(pool.clone(), 256);
-
-    info!("Running database migrations");
-    run_migrations(&pool)
-        .await
-        .context("Failed to run DB migrations")?;
-
-    if env::var("RUN_FIXTURES").unwrap_or_default() == "true" {
-        info!("Running database fixtures");
-        run_fixtures(&pool)
-            .await
-            .context("Failed to run DB fixtures")?;
-    }
 
     let network_id: String = sqlx::query_scalar("SELECT network_id FROM chains WHERE id = $1")
         .bind(&chain_id)

@@ -14,7 +14,7 @@ anyhow = "1"
 async-trait = "0.1"
 alloy = { version = "2.5", features = ["full"] }
 alloy-consensus = "2.5"
-async-nats = "0.50"
+async-nats = "0.53.0"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "migrate", "uuid", "chrono", "rust_decimal", "bigdecimal"] }
 dotenvy = "0.15"
 futures = "0.3"
@@ -25,7 +25,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 rust_decimal = { version = "1.43", features = ["db-postgres"] }
 bigdecimal = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-zeromq = "0.6"
+zeromq = "0.7.0"
 hex = "0.4"
 dashmap = "6.2"
 url = "2.5"

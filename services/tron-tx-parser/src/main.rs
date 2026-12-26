@@ -8,9 +8,8 @@ use rustody_chains::tron::{
 };
 use rustody_core::TronBlockPayload;
 use rustody_db::{
-    get_pending_ingress_for_finalization, init_db_pool, insert_ingress_transaction, run_fixtures,
-    run_migrations, spawn_balance_worker, transition_pending_ingress_status, BalanceUpdate,
-    IngressTransaction,
+    get_pending_ingress_for_finalization, init_db_pool, insert_ingress_transaction,
+    spawn_balance_worker, transition_pending_ingress_status, BalanceUpdate, IngressTransaction,
 };
 use sqlx::PgPool;
 use std::env;
@@ -52,18 +51,6 @@ async fn main() -> Result<()> {
     let pool = init_db_pool(&db_url)
         .await
         .context("Failed to init DB pool")?;
-
-    info!("Running database migrations");
-    run_migrations(&pool)
-        .await
-        .context("Failed to run DB migrations")?;
-
-    if env::var("RUN_FIXTURES").unwrap_or_default() == "true" {
-        info!("Running database fixtures");
-        run_fixtures(&pool)
-            .await
-            .context("Failed to run DB fixtures")?;
-    }
 
     let native_asset_id: String = sqlx::query_scalar(
         "SELECT id FROM assets WHERE chain_id = $1 AND contract_address IS NULL AND deleted_at IS NULL",

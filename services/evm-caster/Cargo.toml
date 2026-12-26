@@ -17,6 +17,4 @@ rustody-db = { path = "../../crates/rustody-db" }
 alloy = { workspace = true }
 alloy-consensus = { workspace = true }
 sqlx = { workspace = true }
-serde = { workspace = true }
-uuid = { workspace = true }
 hex = "0.4.3"

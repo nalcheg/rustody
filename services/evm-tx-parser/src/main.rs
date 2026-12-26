@@ -12,8 +12,8 @@ use dotenvy::dotenv;
 use futures::StreamExt;
 use rustody_core::{EvmBlockPayload, EvmTokenTransfer, EvmTx};
 use rustody_db::{
-    get_tracked_addresses_map_by_network, init_db_pool, insert_ingress_transaction, run_fixtures,
-    run_migrations, IngressTransaction,
+    get_tracked_addresses_map_by_network, init_db_pool, insert_ingress_transaction,
+    IngressTransaction,
 };
 use std::env;
 use std::str::FromStr;
@@ -61,19 +61,7 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to init DB pool")?;
     info!("Database pool initialized");
-
-    info!("Running database migrations");
-    run_migrations(&pool)
-        .await
-        .context("Failed to run DB migrations")?;
-
-    if env::var("RUN_FIXTURES").unwrap_or_default() == "true" {
-        info!("Running database fixtures");
-        run_fixtures(&pool)
-            .await
-            .context("Failed to run DB fixtures")?;
-    }
-
+    
     let tracked_assets: AssetMap = Arc::new(dashmap::DashMap::new());
     start_asset_listener(pool.clone(), chain_id.clone(), tracked_assets.clone()).await?;
 
