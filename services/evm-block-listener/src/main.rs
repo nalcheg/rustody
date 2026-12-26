@@ -38,6 +38,13 @@ async fn main() -> Result<()> {
 
     let stream_name = format!("EVM_BLOCKS_{}", env_prefix);
 
+    let delivery_timeout = std::time::Duration::from_millis(
+        env::var(format!("{}_DELIVERY_TIMEOUT", env_prefix))
+            .ok()
+            .and_then(|val| val.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+    );
+
     match jetstream
         .get_or_create_stream(StreamConfig {
             name: stream_name.to_string(),
@@ -79,14 +86,11 @@ async fn main() -> Result<()> {
 
         let json_payload = serde_json::to_vec(&payload)?;
 
-        let deliver_at = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        let rfc3339_timestamp = chrono::DateTime::<chrono::Utc>::from(deliver_at).to_rfc3339();
+        let deliver_at = std::time::SystemTime::now() + delivery_timeout;
+        let deliver_at_str = chrono::DateTime::<chrono::Utc>::from(deliver_at).to_rfc3339();
 
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert(
-            "Nats-Schedule",
-            format!("@at {}", rfc3339_timestamp).as_str(),
-        );
+        headers.insert("Nats-Schedule", format!("@at {}", deliver_at_str).as_str());
         headers.insert(
             "Nats-Schedule-Target",
             format!("evm.blocks.{}", chain_id).as_str(),
