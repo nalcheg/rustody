@@ -11,9 +11,9 @@ serde_json = { workspace = true }
 dotenvy = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 rustody-core = { path = "../../crates/rustody-core" }
 rustody-db = { path = "../../crates/rustody-db" }
+rustody-telemetry = { path = "../../crates/rustody-telemetry" }
 alloy = { workspace = true }
 dashmap = "6.2.1"
 sqlx = { workspace = true }

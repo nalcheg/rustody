@@ -10,8 +10,10 @@ use rustody_core::{
     default_dust_limit_for_chain, derivation_path_for_network, is_utxo_chain, EvmTxRequestPayload,
     TronTxRequestPayload, UtxoTxRequestPayload, VaultError,
 };
+use rustody_telemetry::{inject_nats_context, EgressTxMetrics};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use tracing::{info_span, Instrument};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -22,6 +24,7 @@ pub struct TenantAppState {
     pub base: AppState,
     pub cache: SystemCache,
     pub jetstream: async_nats::jetstream::Context,
+    pub metrics: EgressTxMetrics,
 }
 
 impl FromRef<TenantAppState> for AppState {
@@ -254,6 +257,40 @@ pub async fn create_tx(
     State(state): State<TenantAppState>,
     TenantAuth(tenant_id): TenantAuth,
     Json(payload): Json<CreateTxRequest>,
+) -> Result<Json<CreateTxResponse>, AppError> {
+    let chain_id = payload.chain_id.clone();
+    let metrics = state.metrics.clone();
+    let span = info_span!(
+        "tx.create",
+        tx.id = %payload.id,
+        tenant.id = %tenant_id,
+        chain.id = %payload.chain_id,
+        asset.id = %payload.asset_id,
+        outcome = tracing::field::Empty,
+    );
+
+    let result = create_tx_inner(state, tenant_id, payload)
+        .instrument(span.clone())
+        .await;
+
+    match &result {
+        Ok(_) => {
+            span.record("outcome", "queued");
+            metrics.record_request(&chain_id, "queued");
+        }
+        Err(_) => {
+            span.record("outcome", "error");
+            metrics.record_request(&chain_id, "error");
+        }
+    }
+
+    result
+}
+
+async fn create_tx_inner(
+    state: TenantAppState,
+    tenant_id: Uuid,
+    payload: CreateTxRequest,
 ) -> Result<Json<CreateTxResponse>, AppError> {
     if payload.chain_id.trim().is_empty() {
         return Err(AppError::BadRequest("chain_id cannot be empty".into()));
@@ -580,9 +617,12 @@ async fn queue_and_publish_egress_tx(
         return Err(AppError::Database(e));
     }
 
+    let mut headers = async_nats::HeaderMap::new();
+    inject_nats_context(&mut headers);
+
     match state
         .jetstream
-        .publish(nats_topic, serialized_nats.into())
+        .publish_with_headers(nats_topic, headers, serialized_nats.into())
         .await
     {
         Ok(ack_future) => {

@@ -4,28 +4,50 @@ use async_nats::jetstream::{self, stream::Config as StreamConfig};
 use dotenvy::dotenv;
 use futures::StreamExt;
 use rustody_core::EvmBlockPayload;
+use rustody_telemetry::{
+    global, init_telemetry, inject_nats_context, BlockPipelineMetrics, TelemetryConfig,
+};
 use std::env;
-use tracing::{error, info};
+use tracing::{error, info, info_span, Instrument};
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(false)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     dotenv().ok();
 
     let chain_id = env::args().nth(1).unwrap_or_else(|| {
         eprintln!("Usage: evm-block-listener <chain_id>");
         std::process::exit(1);
     });
+
+    let telemetry = init_telemetry(TelemetryConfig {
+        service_name: "evm-block-listener".to_string(),
+        chain_id: chain_id.clone(),
+    })?;
+
+    let metrics = BlockPipelineMetrics::new(&global::meter("evm-block-listener"));
 
     let env_prefix = chain_id.to_uppercase().replace('-', "_");
     let ws_env_key = format!("{}_WS", env_prefix);
@@ -73,48 +95,115 @@ async fn main() -> Result<()> {
     let sub = provider.subscribe_blocks().await?;
     let mut stream = sub.into_stream();
 
-    while let Some(header) = stream.next().await {
-        let block_number = header.number;
-        let block_hash = header.hash;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
-        info!(block_number, block_hash = %block_hash, "New block header received");
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                info!("Shutdown signal received, flushing telemetry");
+                break;
+            }
+            maybe_header = stream.next() => {
+                let Some(header) = maybe_header else {
+                    break;
+                };
 
-        let payload = EvmBlockPayload {
-            block_number,
-            block_hash: block_hash.to_string(),
-        };
+                let block_number = header.number;
+                let block_hash = header.hash;
+                let block_hash_str = block_hash.to_string();
 
-        let json_payload = serde_json::to_vec(&payload)?;
+                let detected_span = info_span!(
+                    "block.detected",
+                    chain.id = %chain_id,
+                    block.number = block_number,
+                    block.hash = %block_hash_str,
+                    block.source = "ws",
+                );
 
-        let deliver_at = std::time::SystemTime::now() + delivery_timeout;
-        let deliver_at_str = chrono::DateTime::<chrono::Utc>::from(deliver_at).to_rfc3339();
+                let jetstream = jetstream.clone();
+                let chain_id = chain_id.clone();
+                let metrics = metrics.clone();
 
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Schedule", format!("@at {}", deliver_at_str).as_str());
-        headers.insert(
-            "Nats-Schedule-Target",
-            format!("evm.blocks.{}", chain_id).as_str(),
-        );
+                async move {
+                    metrics.record_block_detected(&chain_id);
 
-        let publish_subject = format!("schedules.evm.blocks.{}.{}", chain_id, block_number);
+                    let payload = EvmBlockPayload {
+                        block_number,
+                        block_hash: block_hash_str.clone(),
+                    };
 
-        match jetstream
-            .publish_with_headers(publish_subject.clone(), headers, json_payload.into())
-            .await
-        {
-            Ok(ack) => match ack.await {
-                Ok(_) => {
-                    info!(block_number, block_hash = %block_hash, subject = %publish_subject, "Published block hash to NATS")
+                    let json_payload = match serde_json::to_vec(&payload) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            error!(
+                                event = "block_detect_failed",
+                                chain_id = %chain_id,
+                                block_number,
+                                block_hash = %block_hash_str,
+                                error_msg = %e,
+                            );
+                            return;
+                        }
+                    };
+
+                    let deliver_at = std::time::SystemTime::now() + delivery_timeout;
+                    let deliver_at_str =
+                        chrono::DateTime::<chrono::Utc>::from(deliver_at).to_rfc3339();
+                    let publish_subject =
+                        format!("schedules.evm.blocks.{}.{}", chain_id, block_number);
+
+                    let publish_span = info_span!(
+                        "nats.publish",
+                        messaging.destination.name = %publish_subject,
+                    );
+
+                    let publish_result = async {
+                        let mut headers = async_nats::HeaderMap::new();
+                        headers.insert("Nats-Schedule", format!("@at {}", deliver_at_str).as_str());
+                        headers.insert(
+                            "Nats-Schedule-Target",
+                            format!("evm.blocks.{}", chain_id).as_str(),
+                        );
+                        inject_nats_context(&mut headers);
+
+                        jetstream
+                            .publish_with_headers(
+                                publish_subject.clone(),
+                                headers,
+                                json_payload.into(),
+                            )
+                            .await?
+                            .await
+                            .map_err(anyhow::Error::from)
+                    }
+                    .instrument(publish_span)
+                    .await;
+
+                    match publish_result {
+                        Ok(_) => info!(
+                            event = "block_detected",
+                            chain_id = %chain_id,
+                            block_number,
+                            block_hash = %block_hash_str,
+                            subject = %publish_subject,
+                        ),
+                        Err(e) => error!(
+                            event = "block_detect_failed",
+                            chain_id = %chain_id,
+                            block_number,
+                            block_hash = %block_hash_str,
+                            subject = %publish_subject,
+                            error_msg = %e,
+                        ),
+                    }
                 }
-                Err(e) => {
-                    error!(block_number, block_hash = %block_hash, error = %e, "Failed to receive ack from NATS for block")
-                }
-            },
-            Err(e) => {
-                error!(block_number, block_hash = %block_hash, error = %e, "Failed to publish block to NATS")
+                .instrument(detected_span)
+                .await;
             }
         }
     }
 
+    telemetry.shutdown();
     Ok(())
 }

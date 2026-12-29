@@ -1,5 +1,6 @@
 use axum::Router;
-use rustody_api_utils::{bootstrap_api, create_app_state};
+use rustody_api_utils::{bootstrap_api, create_app_state_without_tracing};
+use rustody_telemetry::{global, init_telemetry, EgressTxMetrics, TelemetryConfig};
 use utoipa::{
     openapi::security::{ApiKey, ApiKeyValue, SecurityScheme},
     Modify, OpenApi,
@@ -38,7 +39,14 @@ struct ApiDoc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
-    let base_state = create_app_state().await?;
+
+    let telemetry = init_telemetry(TelemetryConfig {
+        service_name: "tenant-api".to_string(),
+        chain_id: "all".to_string(),
+    })?;
+    let metrics = EgressTxMetrics::new(&global::meter("tenant-api"));
+
+    let base_state = create_app_state_without_tracing().await?;
 
     let cache = cache::SystemCache::init(&base_state.pool).await?;
 
@@ -51,9 +59,12 @@ async fn main() -> anyhow::Result<()> {
         base: base_state,
         cache,
         jetstream,
+        metrics,
     };
 
     let tenant_router = Router::new().merge(api::router(tenant_state));
 
-    bootstrap_api("Tenant API", 8000, tenant_router, Some(ApiDoc::openapi())).await
+    let res = bootstrap_api("Tenant API", 8000, tenant_router, Some(ApiDoc::openapi())).await;
+    telemetry.shutdown();
+    res
 }

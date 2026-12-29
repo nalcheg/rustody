@@ -205,6 +205,12 @@ pub async fn create_app_state() -> anyhow::Result<AppState> {
         .flatten_event(true)
         .init();
 
+    create_app_state_without_tracing().await
+}
+
+pub async fn create_app_state_without_tracing() -> anyhow::Result<AppState> {
+    dotenvy::dotenv().ok();
+
     let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pool = rustody_db::init_db_pool(&db_url).await?;
     let vault = VaultClient::from_env();
