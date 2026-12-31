@@ -12,7 +12,7 @@ use rustody_core::{EvmBlockPayload, EvmTokenTransfer, EvmTx};
 use rustody_db::{
     get_tracked_addresses_map_by_network, insert_ingress_transaction, IngressTransaction,
 };
-use rustody_telemetry::{extract_nats_context, BlockPipelineMetrics, OpenTelemetrySpanExt};
+use rustody_telemetry::{extract_nats_context, nak_delay, BlockPipelineMetrics, OpenTelemetrySpanExt};
 use sqlx::{Pool, Postgres};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -78,6 +78,9 @@ impl<P: Provider<AnyNetwork>> BlockProcessor<P> {
             ),
             Err(_) => ("", "", 0, 0),
         };
+        if nats_delivery_count > 1 {
+            self.metrics.record_block_retry(&self.chain_id);
+        }
 
         let block_span = info_span!(
             "block.process",
@@ -687,9 +690,4 @@ async fn nack_message(msg: &Message, delivery_count: i64) {
     let _ = async { msg.ack_with(AckKind::Nak(Some(delay))).await }
         .instrument(nack_span)
         .await;
-}
-
-fn nak_delay(delivery_count: i64) -> Duration {
-    let shift = delivery_count.saturating_sub(1).clamp(0, 5) as u32;
-    Duration::from_secs((1u64 << shift).min(30))
 }
